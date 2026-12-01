@@ -20,6 +20,8 @@ import {
   type CustomizableLicenseType,
 } from "@/components/dashboard/LicenseSelector";
 
+const MIN_BEAT_TAGS = 3;
+
 export default function EditBeatPage() {
   const { user } = useAuth();
   const router = useRouter();
@@ -38,6 +40,13 @@ export default function EditBeatPage() {
   );
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
   const isTypingBpmRef = useRef(false);
+
+  const parsedTags = tags
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const hasEnoughTags = parsedTags.length >= MIN_BEAT_TAGS;
+  const showTagsError = (attemptedSubmit || tags.trim().length > 0) && !hasEnoughTags;
 
   const handleBpmKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (bpm === "" && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
@@ -138,6 +147,10 @@ export default function EditBeatPage() {
       setError("Title, BPM, and key are required.");
       return;
     }
+    if (!hasEnoughTags) {
+      setError(`Please add at least ${MIN_BEAT_TAGS} comma-separated tags.`);
+      return;
+    }
     if (!licenseValidation.valid) {
       setError(
         licenseValidation.globalError ||
@@ -153,7 +166,6 @@ export default function EditBeatPage() {
       const beatRef = doc(db, "beats", id);
       
       const parsedBpm = bpm ? parseInt(bpm, 10) : null;
-      const parsedTags = tags.split(",").map(t => t.trim()).filter(Boolean);
 
       // Fetch existing licenses to preserve fileUrl paths
       const beatDoc = await getDoc(beatRef);
@@ -301,16 +313,39 @@ export default function EditBeatPage() {
             </div>
 
             <div className="space-y-2">
-              <label htmlFor="tags" className="text-sm font-medium">Tags</label>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="tags" className="text-sm font-medium">
+                  Tags *{" "}
+                  <span className="text-xs text-muted-foreground font-normal">
+                    (Min. {MIN_BEAT_TAGS}, comma separated)
+                  </span>
+                </label>
+                <span
+                  className={`text-xs ${
+                    hasEnoughTags ? "text-muted-foreground" : "text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  {parsedTags.length}/{MIN_BEAT_TAGS} min
+                </span>
+              </div>
               <input
                 id="tags"
                 type="text"
+                required
+                aria-invalid={showTagsError}
+                aria-describedby={showTagsError ? "tags-hint" : undefined}
                 className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                 placeholder="trap, dark, lo-fi (comma separated)"
                 value={tags}
                 onChange={(e) => setTags(e.target.value)}
                 disabled={isSaving}
               />
+              {showTagsError && (
+                <p id="tags-hint" className="text-xs text-destructive">
+                  Add at least {MIN_BEAT_TAGS - parsedTags.length} more{" "}
+                  {MIN_BEAT_TAGS - parsedTags.length === 1 ? "tag" : "tags"} separated by commas.
+                </p>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -353,6 +388,7 @@ export default function EditBeatPage() {
                 !title.trim() ||
                 !bpm ||
                 !key.trim() ||
+                !hasEnoughTags ||
                 !validateLicenseItems(licenses).valid
               }
               className="gap-2"

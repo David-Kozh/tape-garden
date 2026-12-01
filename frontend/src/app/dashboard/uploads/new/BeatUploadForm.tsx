@@ -19,6 +19,8 @@ import {
   type LicenseFormItem,
 } from "@/components/dashboard/LicenseSelector";
 
+const MIN_BEAT_TAGS = 3;
+
 export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
   const { user } = useAuth();
   const router = useRouter();
@@ -36,6 +38,13 @@ export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
     createDefaultLicenseItems()
   );
   const [attemptedSubmit, setAttemptedSubmit] = useState(false);
+
+  const parsedTags = tags
+    .split(",")
+    .map((t) => t.trim())
+    .filter(Boolean);
+  const hasEnoughTags = parsedTags.length >= MIN_BEAT_TAGS;
+  const showTagsError = (attemptedSubmit || tags.trim().length > 0) && !hasEnoughTags;
 
   const [previewFile, setPreviewFile] = useState<File | null>(null);
   const [stemsFile, setStemsFile] = useState<File | null>(null);
@@ -192,6 +201,10 @@ export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
       setError("Please fill in all required fields and select files.");
       return;
     }
+    if (!hasEnoughTags) {
+      setError(`Please add at least ${MIN_BEAT_TAGS} comma-separated tags.`);
+      return;
+    }
     if (!licenseValidation.valid) {
       setError(
         licenseValidation.globalError ||
@@ -239,7 +252,7 @@ export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
           title,
           bpm: bpm ? parseInt(bpm, 10) : 0,
           key: normalizedKey,
-          tags: tags.split(",").map(t => t.trim()).filter(Boolean),
+          tags: parsedTags,
           ...(coverArtFileName ? { coverArtFile: coverArtFileName } : {}),
           licenses: licenseValidation.sortedLicenses.map((license) => ({
             type: license.type,
@@ -378,16 +391,39 @@ export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
             </div>
 
             <div className="space-y-2">
-              <label htmlFor="tags" className="text-sm font-medium">Tags</label>
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="tags" className="text-sm font-medium">
+                  Tags *{" "}
+                  <span className="text-xs text-muted-foreground font-normal">
+                    (Min. {MIN_BEAT_TAGS}, comma separated)
+                  </span>
+                </label>
+                <span
+                  className={`text-xs ${
+                    hasEnoughTags ? "text-muted-foreground" : "text-amber-600 dark:text-amber-400"
+                  }`}
+                >
+                  {parsedTags.length}/{MIN_BEAT_TAGS} min
+                </span>
+              </div>
               <input
                 id="tags"
                 type="text"
+                required
+                aria-invalid={showTagsError}
+                aria-describedby={showTagsError ? "tags-hint" : undefined}
                 className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                 placeholder="trap, dark, lo-fi (comma separated)"
                 value={tags}
                 onChange={(e) => setTags(e.target.value)}
                 disabled={isUploading}
               />
+              {showTagsError && (
+                <p id="tags-hint" className="text-xs text-destructive">
+                  Add at least {MIN_BEAT_TAGS - parsedTags.length} more{" "}
+                  {MIN_BEAT_TAGS - parsedTags.length === 1 ? "tag" : "tags"} separated by commas.
+                </p>
+              )}
             </div>
           </CardContent>
         </Card>
@@ -530,6 +566,7 @@ export function BeatUploadForm({ onCancel }: { onCancel: () => void }) {
               !title.trim() ||
               !bpm ||
               !key.trim() ||
+              !hasEnoughTags ||
               !previewFile ||
               !stemsFile ||
               !validateLicenseItems(licenses).valid
