@@ -176,5 +176,10 @@ service cloud.firestore {
         request.resource.data.caseNotes.size() == 0;
       allow read, update, delete: if isAdmin();
     }
+
+    // 12. Beat Embeddings collection security (Admin SDK only: Cloud Functions & Server Actions)
+    match /beatEmbeddings/{beatId} {
+      allow read, write: if false;
+    }
   }
 }

@@ -9,13 +9,15 @@
     "start": "npm run shell",
     "deploy": "firebase deploy --only functions",
     "logs": "firebase functions:log",
-    "backfill:algolia": "npm run build && node scripts/backfillAlgoliaBeats.js"
+    "backfill:algolia": "npm run build && node scripts/backfillAlgoliaBeats.js",
+    "backfill:embeddings": "node scripts/backfillBeatEmbeddings.js"
   },
   "engines": {
     "node": "22"
   },
   "main": "lib/index.js",
   "dependencies": {
+    "@google/genai": "^3.6.1",
     "@react-pdf/renderer": "^4.9.0",
     "@types/react": "^19.3.0",
     "algoliasearch": "^5.63.0",

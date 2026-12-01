@@ -10,12 +10,20 @@ import {
   renderLicensePdfBuffer,
   resolveSellerLegalNameFromStripe,
 } from "./licenses/generateLicensePdf.js";
+import {
+  BEAT_EMBEDDINGS_COLLECTION,
+  buildBeatEmbeddingText,
+  didSemanticBeatFieldsChange,
+  generateDocumentEmbedding,
+  generateDocumentEmbeddingsBatch,
+} from "./embeddings.js";
 
 const stripeSecretKey = defineSecret("STRIPE_SECRET_KEY");
 const stripeWebhookSecret = defineSecret("STRIPE_WEBHOOK_SECRET");
 const resendApiKey = defineSecret("RESEND_API_KEY");
 const algoliaAppId = defineSecret("ALGOLIA_APP_ID");
 const algoliaAdminKey = defineSecret("ALGOLIA_ADMIN_KEY");
+const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
 const ALGOLIA_BEATS_INDEX = "beats";
 
@@ -2557,6 +2565,207 @@ export const onProducerUpdated = functions
       }
     } catch (error) {
       console.error(`[onProducerUpdated] Error syncing beats for producer ${userId}:`, error);
+      throw error;
+    }
+  });
+
+/**
+ * Cloud Function Trigger: syncBeatEmbedding
+ * Synchronizes 768-dim semantic embeddings in the isolated `beatEmbeddings` collection
+ * whenever a beat document in `tape-garden-db` is created, updated, or deleted.
+ * Strictly indexes only beats where status === "published" AND producer's stripeStatus === "active".
+ */
+export const syncBeatEmbedding = functions
+  .region("us-east4")
+  .runWith({ maxInstances: 10, secrets: [geminiApiKey] })
+  .firestore
+  .database("tape-garden-db")
+  .document("beats/{beatId}")
+  .onWrite(async (change, context) => {
+    const beatId = context.params.beatId;
+    const apiKey = geminiApiKey.value();
+
+    if (!apiKey) {
+      console.warn("[syncBeatEmbedding] GEMINI_API_KEY not configured. Skipping embedding sync.");
+      return;
+    }
+
+    const db = getFirestore(admin.app(), "tape-garden-db");
+    const embeddingRef = db.collection(BEAT_EMBEDDINGS_COLLECTION).doc(beatId);
+
+    try {
+      // 1. Deleted beat -> remove vector record
+      if (!change.after.exists) {
+        await embeddingRef.delete();
+        console.log(`[syncBeatEmbedding] Deleted beatEmbedding ${beatId}.`);
+        return;
+      }
+
+      const afterData = change.after.data()!;
+      if (afterData.status !== "published") {
+        // Only delete if newly created or previously published
+        if (!change.before.exists || change.before.data()?.status === "published") {
+          await embeddingRef.delete();
+          console.log(
+            `[syncBeatEmbedding] Removed non-published beat ${beatId} (status: ${afterData.status}) from beatEmbeddings.`
+          );
+        }
+        return;
+      }
+
+      // 2. No-op guard: skip if already published and no semantic/eligibility fields changed
+      if (change.before.exists && !didSemanticBeatFieldsChange(change.before.data()!, afterData)) {
+        return;
+      }
+
+      // 3. Verify producer payment eligibility (approved producer with active Stripe Connect)
+      const producerId = afterData.producerId;
+      if (!producerId) {
+        await embeddingRef.delete();
+        return;
+      }
+
+      const producerDoc = await db.collection("users").doc(producerId).get();
+      if (!producerDoc.exists) {
+        await embeddingRef.delete();
+        console.log(`[syncBeatEmbedding] Producer ${producerId} not found; removed beatEmbedding ${beatId}.`);
+        return;
+      }
+
+      const producerData = producerDoc.data()!;
+      const isAcceptingPayments =
+        producerData.role === "producer" &&
+        producerData.producerProfile?.status === "approved" &&
+        producerData.producerProfile?.stripeStatus === "active";
+
+      if (!isAcceptingPayments) {
+        await embeddingRef.delete();
+        console.log(
+          `[syncBeatEmbedding] Producer ${producerId} is not actively accepting payments; removed beatEmbedding ${beatId}.`
+        );
+        return;
+      }
+
+      // 4. Generate 768-dim L2-normalized embedding and write to beatEmbeddings/{beatId}
+      const compositeText = buildBeatEmbeddingText(afterData);
+      const vectorValues = await generateDocumentEmbedding(apiKey, compositeText);
+
+      await embeddingRef.set({
+        producerId,
+        embedding: FieldValue.vector(vectorValues),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
+      console.log(`[syncBeatEmbedding] Synced beatEmbedding ${beatId} ("${afterData.title || ""}").`);
+    } catch (error) {
+      console.error(`[syncBeatEmbedding] Error syncing beatEmbedding ${beatId}:`, error);
+      throw error;
+    }
+  });
+
+/**
+ * Cloud Function Trigger: syncProducerBeatEmbeddings
+ * Watches `users/{userId}` for transitions in payment eligibility
+ * (`role === "producer"`, `producerProfile.status === "approved"`, `producerProfile.stripeStatus === "active"`).
+ * Early-exits immediately on unrelated user updates (including displayName edits, since producerName is omitted from embeddings).
+ */
+export const syncProducerBeatEmbeddings = functions
+  .region("us-east4")
+  .runWith({ maxInstances: 10, secrets: [geminiApiKey] })
+  .firestore
+  .database("tape-garden-db")
+  .document("users/{userId}")
+  .onWrite(async (change, context) => {
+    const userId = context.params.userId;
+
+    if (!change.before.exists && change.after.exists) {
+      return;
+    }
+
+    const beforeData = change.before.exists ? change.before.data()! : null;
+    const afterData = change.after.exists ? change.after.data()! : null;
+
+    const wasEligible = Boolean(
+      beforeData &&
+        beforeData.role === "producer" &&
+        beforeData.producerProfile?.status === "approved" &&
+        beforeData.producerProfile?.stripeStatus === "active"
+    );
+
+    const isEligible = Boolean(
+      afterData &&
+        afterData.role === "producer" &&
+        afterData.producerProfile?.status === "approved" &&
+        afterData.producerProfile?.stripeStatus === "active"
+    );
+
+    // Fast early exit unless Stripe/producer eligibility flipped
+    if (wasEligible === isEligible) {
+      return;
+    }
+
+    const apiKey = geminiApiKey.value();
+    if (!apiKey) {
+      console.warn("[syncProducerBeatEmbeddings] GEMINI_API_KEY not configured. Skipping sync.");
+      return;
+    }
+
+    const db = getFirestore(admin.app(), "tape-garden-db");
+
+    try {
+      if (!wasEligible && isEligible) {
+        // Producer became payment-eligible -> batch-generate embeddings for their published beats
+        const beatsSnap = await db
+          .collection("beats")
+          .where("producerId", "==", userId)
+          .where("status", "==", "published")
+          .get();
+
+        if (beatsSnap.empty) return;
+
+        const texts = beatsSnap.docs.map((doc) => buildBeatEmbeddingText(doc.data()));
+        const vectors = await generateDocumentEmbeddingsBatch(apiKey, texts);
+
+        const batchLimit = 400;
+        for (let i = 0; i < beatsSnap.docs.length; i += batchLimit) {
+          const batch = db.batch();
+          const slice = beatsSnap.docs.slice(i, i + batchLimit);
+          slice.forEach((doc, idx) => {
+            const ref = db.collection(BEAT_EMBEDDINGS_COLLECTION).doc(doc.id);
+            batch.set(ref, {
+              producerId: userId,
+              embedding: FieldValue.vector(vectors[i + idx]),
+              updatedAt: FieldValue.serverTimestamp(),
+            });
+          });
+          await batch.commit();
+        }
+        console.log(
+          `[syncProducerBeatEmbeddings] Embedded ${beatsSnap.docs.length} published beats for producer ${userId}.`
+        );
+      } else if (wasEligible && !isEligible) {
+        // Producer lost eligibility or was deleted -> remove all their records directly from beatEmbeddings
+        const embSnap = await db
+          .collection(BEAT_EMBEDDINGS_COLLECTION)
+          .where("producerId", "==", userId)
+          .get();
+
+        if (embSnap.empty) return;
+
+        const batchLimit = 400;
+        for (let i = 0; i < embSnap.docs.length; i += batchLimit) {
+          const batch = db.batch();
+          embSnap.docs.slice(i, i + batchLimit).forEach((doc) => batch.delete(doc.ref));
+          await batch.commit();
+        }
+        console.log(
+          `[syncProducerBeatEmbeddings] Removed ${embSnap.docs.length} beatEmbeddings for producer ${userId}.`
+        );
+      }
+    } catch (error) {
+      console.error(
+        `[syncProducerBeatEmbeddings] Error syncing beatEmbeddings for producer ${userId}:`,
+        error
+      );
       throw error;
     }
   });

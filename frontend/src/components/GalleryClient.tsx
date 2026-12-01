@@ -7,6 +7,7 @@ import { FeaturedCard } from "@/components/FeaturedCard";
 import { ProducerCard } from "@/components/ProducerCard";
 import { getPublishedBeats, getApprovedProducers, BeatWithProducer } from "@/lib/services/gallery";
 import { getPublishedSamplePacks, SamplePackWithProducer } from "@/lib/services/samplePacks";
+import { searchSimilarBeats } from "@/lib/services/vectorSearch";
 import { searchAlgoliaBeats, isAlgoliaConfigured } from "@/lib/algolia";
 import { User } from "@/types";
 import { Input } from "@/components/ui/input";
@@ -14,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Skeleton } from "@/components/ui/skeleton";
 import { Search, SlidersHorizontal, Loader2 } from "lucide-react";
 
 const AVAILABLE_BEAT_GENRES = ["Hip Hop", "R&B", "Trap", "Lo-Fi", "Pop", "Electronic", "Boom Bap", "Drill"];
@@ -34,7 +36,9 @@ export function GalleryClient() {
 
   const [beats, setBeats] = useState<BeatWithProducer[]>([]);
   const [algoliaBeats, setAlgoliaBeats] = useState<BeatWithProducer[]>([]);
+  const [similarBeats, setSimilarBeats] = useState<BeatWithProducer[]>([]);
   const [isSearchingBeats, setIsSearchingBeats] = useState(false);
+  const [isSearchingSimilarBeats, setIsSearchingSimilarBeats] = useState(false);
   const [packs, setPacks] = useState<SamplePackWithProducer[]>([]);
   const [producers, setProducers] = useState<User[]>([]);
   const [isLoading, setIsLoading] = useState(true);
@@ -52,10 +56,13 @@ export function GalleryClient() {
   // Debounce search query (250ms)
   useEffect(() => {
     const timer = setTimeout(() => {
+      if (view === "beats" && algoliaEnabled && searchQuery.trim() !== "") {
+        setIsSearchingBeats(true);
+      }
       setDebouncedSearchQuery(searchQuery);
     }, 250);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, view, algoliaEnabled]);
 
   // Fetch default catalog data from Firestore
   useEffect(() => {
@@ -87,35 +94,66 @@ export function GalleryClient() {
     loadData();
   }, [view, beatTags, packTags, debouncedSearchQuery, algoliaEnabled]);
 
-  // Execute typo-tolerant Algolia search when view === "beats" and query is non-empty
+  // Execute typo-tolerant Algolia search + semantic vector fallback (< 3 hits) when view === "beats"
   useEffect(() => {
     let isCancelled = false;
 
-    async function runAlgoliaSearch() {
+    async function runBeatSearch() {
       if (view !== "beats" || !algoliaEnabled || debouncedSearchQuery.trim() === "") {
         setIsSearchingBeats(false);
+        setIsSearchingSimilarBeats(false);
+        setSimilarBeats([]);
         return;
       }
 
       setIsSearchingBeats(true);
+      let hits: BeatWithProducer[] = [];
+
       try {
-        const hits = await searchAlgoliaBeats(debouncedSearchQuery, beatTags);
-        if (!isCancelled) {
-          setAlgoliaBeats(hits);
-        }
+        hits = await searchAlgoliaBeats(debouncedSearchQuery, beatTags);
       } catch (error) {
         console.error("Error searching beats via Algolia:", error);
+        hits = [];
+      }
+
+      if (isCancelled) return;
+
+      if (hits.length >= 3) {
+        setAlgoliaBeats(hits);
+        setSimilarBeats([]);
+        setIsSearchingSimilarBeats(false);
+        setIsSearchingBeats(false);
+        return;
+      }
+
+      // Fewer than 3 primary matches -> render primary matches immediately & dispatch vector fallback
+      setAlgoliaBeats(hits);
+      setSimilarBeats([]);
+      setIsSearchingSimilarBeats(true);
+      setIsSearchingBeats(false);
+
+      try {
+        const fallbackBeats = await searchSimilarBeats({
+          query: debouncedSearchQuery,
+          tags: beatTags,
+          excludeIds: hits.map((h) => h.id),
+        });
         if (!isCancelled) {
-          setAlgoliaBeats([]);
+          setSimilarBeats(fallbackBeats);
+        }
+      } catch (error) {
+        console.error("Error fetching semantic fallback beats:", error);
+        if (!isCancelled) {
+          setSimilarBeats([]);
         }
       } finally {
         if (!isCancelled) {
-          setIsSearchingBeats(false);
+          setIsSearchingSimilarBeats(false);
         }
       }
     }
 
-    runAlgoliaSearch();
+    runBeatSearch();
 
     return () => {
       isCancelled = true;
@@ -244,37 +282,96 @@ export function GalleryClient() {
       ) : (
         <div className="grid grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
           {view === "beats" && (
-            filteredBeats.length > 0 ? (
-              <>
-                <div className="col-span-full grid grid-cols-2 gap-4 md:hidden">
-                  {filteredBeats.map(beat => (
-                    <FeaturedCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
-                  ))}
-                </div>
-                <div className="col-span-full hidden md:grid md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
-                  {filteredBeats.map(beat => (
-                    <ItemCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div className="col-span-full flex flex-col items-center justify-center text-center text-muted-foreground py-12 gap-3">
-                <p>No beats found matching your criteria. Try alternate keywords or reset your filters.</p>
-                {(searchQuery.trim() !== "" || beatTags.length > 0) && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setSearchQuery("");
-                      setDebouncedSearchQuery("");
-                      setBeatTags([]);
-                    }}
-                  >
-                    Reset Search & Filters
-                  </Button>
+            <>
+              {filteredBeats.length > 0 && (
+                <>
+                  <div className="col-span-full grid grid-cols-2 gap-4 md:hidden">
+                    {filteredBeats.map(beat => (
+                      <FeaturedCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
+                    ))}
+                  </div>
+                  <div className="col-span-full hidden md:grid md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
+                    {filteredBeats.map(beat => (
+                      <ItemCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {isAlgoliaSearchActive && (isSearchingSimilarBeats || similarBeats.length > 0) && (
+                <section
+                  aria-busy={isSearchingSimilarBeats}
+                  aria-live="polite"
+                  className={`col-span-full flex flex-col gap-4 ${
+                    filteredBeats.length > 0 ? "border-t border-border/50 pt-6 mt-2" : ""
+                  }`}
+                >
+                  <div className="flex items-baseline justify-between gap-2">
+                    <h2 className="text-lg sm:text-xl font-semibold tracking-tight text-foreground">
+                      Similar vibe:
+                    </h2>
+                    {beatTags.length > 0 && filteredBeats.length === 0 && (
+                      <span className="text-xs text-muted-foreground">
+                        Across the catalog
+                      </span>
+                    )}
+                  </div>
+
+                  {isSearchingSimilarBeats ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-4 md:hidden">
+                        {Array.from({ length: 4 }).map((_, idx) => (
+                          <Skeleton key={idx} className="col-span-2 h-28 rounded-2xl" />
+                        ))}
+                      </div>
+                      <div className="hidden md:grid md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
+                        {Array.from({ length: Math.max(4, 8 - filteredBeats.length) }).map((_, idx) => (
+                          <div key={idx} className="flex flex-col gap-2.5">
+                            <Skeleton className="aspect-square w-full rounded-2xl" />
+                            <Skeleton className="h-5 w-3/4 rounded-md" />
+                            <Skeleton className="h-4 w-1/2 rounded-md" />
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="grid grid-cols-2 gap-4 md:hidden">
+                        {similarBeats.map(beat => (
+                          <FeaturedCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
+                        ))}
+                      </div>
+                      <div className="hidden md:grid md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
+                        {similarBeats.map(beat => (
+                          <ItemCard key={beat.id} item={{ ...beat, itemType: "beat" }} />
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </section>
+              )}
+
+              {filteredBeats.length === 0 &&
+                (!isAlgoliaSearchActive || (!isSearchingSimilarBeats && similarBeats.length === 0)) && (
+                  <div className="col-span-full flex flex-col items-center justify-center text-center text-muted-foreground py-12 gap-3">
+                    <p>No beats found matching your criteria. Try alternate keywords or reset your filters.</p>
+                    {(searchQuery.trim() !== "" || beatTags.length > 0) && (
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setSearchQuery("");
+                          setDebouncedSearchQuery("");
+                          setBeatTags([]);
+                          setSimilarBeats([]);
+                        }}
+                      >
+                        Reset Search & Filters
+                      </Button>
+                    )}
+                  </div>
                 )}
-              </div>
-            )
+            </>
           )}
 
           {view === "packs" && (
