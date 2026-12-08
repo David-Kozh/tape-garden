@@ -159,7 +159,16 @@ export default function CheckoutPage() {
             )}
 
             <p className="text-xs text-center text-muted-foreground mt-4">
-              By proceeding, you agree to Tape Garden&apos;s Terms of Service and licensing agreements.
+              By proceeding, you agree to Tape Garden&apos;s{" "}
+              <Link
+                href="/terms"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline underline-offset-4 hover:text-foreground transition-colors"
+              >
+                Terms of Service
+              </Link>{" "}
+              and licensing agreements.
             </p>
           </div>
         </div>

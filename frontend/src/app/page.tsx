@@ -134,8 +134,8 @@ export default async function Home() {
           <span>&copy; {new Date().getFullYear()} Tape Garden. All rights reserved.</span>
         </div>
         <div className="flex gap-6">
-          <a href="#" className="hover:text-zinc-900 transition-colors">Terms</a>
-          <a href="#" className="hover:text-zinc-900 transition-colors">Privacy</a>
+          <Link href="/terms" target="_blank" rel="noopener noreferrer" className="hover:text-zinc-900 transition-colors">Terms</Link>
+          <Link href="/privacy" target="_blank" rel="noopener noreferrer" className="hover:text-zinc-900 transition-colors">Privacy</Link>
           <Link href="/apply" className="hover:text-zinc-900 transition-colors">Apply</Link>
           <a href="https://github.com/David-Kozh/tape-garden" target="_blank" rel="noopener noreferrer" className="hover:text-zinc-900 transition-colors">GitHub</a>
         </div>
