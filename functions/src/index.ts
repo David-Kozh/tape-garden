@@ -1525,6 +1525,7 @@ export const createStripeConnectAccount = functions
       if (!stripeAccountId) {
         const account = await stripe.accounts.create({
           type: "express",
+          country: "US",
           email: userData.email,
           capabilities: {
             transfers: { requested: true },
