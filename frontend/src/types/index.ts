@@ -45,7 +45,7 @@ export interface User {
     socialLinks: string[];
     avatarUrl: string;
     backgroundPattern?: string; // ID of the selected Hero Pattern (e.g. 'topography')
-    stripeStatus?: "pending" | "active" | null;
+    stripeStatus?: "pending" | "active" | "restricted" | null;
   } | null;
 }
 

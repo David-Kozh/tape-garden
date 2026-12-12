@@ -49,14 +49,14 @@ export default function DashboardOverview() {
             const currentStatus = userData.producerProfile.stripeStatus;
             setStripeStatus(currentStatus);
 
-            // Auto-verify if stuck in pending
-            if (currentStatus === "pending") {
+            // Auto-verify if pending or restricted
+            if (currentStatus === "pending" || currentStatus === "restricted") {
               try {
                 const verifyStripeAccount = httpsCallable(functions, "verifyStripeAccount");
                 const res = await verifyStripeAccount();
                 const verifyData = res.data as { status: string };
-                if (verifyData.status === "active") {
-                  setStripeStatus("active");
+                if (verifyData.status && verifyData.status !== "not_connected") {
+                  setStripeStatus(verifyData.status);
                 }
               } catch (e) {
                 console.error("Error verifying Stripe account status:", e);
@@ -165,20 +165,28 @@ export default function DashboardOverview() {
                   Connect Stripe
                 </Button>
               </div>
-            ) : stripeStatus === "pending" ? (
-              <div className="space-y-4">
-                <p className="text-sm text-amber-600 dark:text-amber-400 font-medium">Your Stripe account is pending verification. Please complete onboarding.</p>
-                <Button onClick={handleConnectStripe} disabled={stripeLoading} variant="outline" className="w-full">
-                  {stripeLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  Resume Onboarding
-                </Button>
-              </div>
-            ) : (
+            ) : stripeStatus === "active" ? (
               <div className="space-y-4">
                 <p className="text-sm text-green-600 dark:text-green-400 font-medium">Your Stripe account is active and ready to receive payouts.</p>
                 <Button onClick={handleViewStripeDashboard} disabled={stripeLoading} variant="outline" className="w-full">
                   {stripeLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
                   View Stripe Dashboard
+                </Button>
+              </div>
+            ) : stripeStatus === "restricted" ? (
+              <div className="space-y-4">
+                <p className="text-sm text-destructive font-medium">Your Stripe account is restricted and requires additional verification before you can receive payouts.</p>
+                <Button onClick={handleConnectStripe} disabled={stripeLoading} variant="outline" className="w-full">
+                  {stripeLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  Complete Verification
+                </Button>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-sm text-amber-600 dark:text-amber-400 font-medium">Your Stripe account is pending verification. Please complete onboarding.</p>
+                <Button onClick={handleConnectStripe} disabled={stripeLoading} variant="outline" className="w-full">
+                  {stripeLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                  Resume Onboarding
                 </Button>
               </div>
             )}

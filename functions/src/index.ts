@@ -1475,6 +1475,24 @@ export const generateDownloadUrl = functions
     }
   });
 
+type StripeConnectStatus = "active" | "restricted" | "pending";
+
+function resolveStripeAccountStatus(account: Stripe.Account): StripeConnectStatus {
+  if (
+    account.details_submitted &&
+    account.payouts_enabled &&
+    account.capabilities?.transfers === "active"
+  ) {
+    return "active";
+  }
+
+  if (account.details_submitted || Boolean(account.requirements?.disabled_reason)) {
+    return "restricted";
+  }
+
+  return "pending";
+}
+
 /**
  * Cloud Function HTTPS Callable: createStripeConnectAccount
  * Creates an Express account for a producer and returns an onboarding URL.
@@ -1508,6 +1526,9 @@ export const createStripeConnectAccount = functions
         const account = await stripe.accounts.create({
           type: "express",
           email: userData.email,
+          capabilities: {
+            transfers: { requested: true },
+          },
         });
         stripeAccountId = account.id;
 
@@ -1594,15 +1615,16 @@ export const verifyStripeAccount = functions
 
       const stripe = new Stripe(stripeSecretKey.value(), { apiVersion: "2026-09-30.endive" });
       const account = await stripe.accounts.retrieve(userData.stripeAccountId);
+      const nextStatus = resolveStripeAccountStatus(account);
+      const currentStatus = userData.producerProfile?.stripeStatus;
 
-      if (account.details_submitted && account.payouts_enabled) {
+      if (currentStatus !== nextStatus) {
         await userRef.update({
-          "producerProfile.stripeStatus": "active"
+          "producerProfile.stripeStatus": nextStatus,
         });
-        return { status: "active" };
-      } else {
-        return { status: "pending" };
       }
+
+      return { status: nextStatus };
     } catch (error) {
       console.error("[verifyStripeAccount] Error:", error);
       throw new functions.https.HttpsError("internal", "An error occurred verifying Stripe account.");
@@ -1988,14 +2010,16 @@ export const stripeWebhook = functions
     try {
       if (event.type === "account.updated") {
         const account = event.data.object as Stripe.Account;
-        if (account.details_submitted && account.payouts_enabled) {
-          // Find the producer and update their status
-          const usersSnap = await db.collection("users").where("stripeAccountId", "==", account.id).get();
-          if (!usersSnap.empty) {
-            await usersSnap.docs[0].ref.update({
-              "producerProfile.stripeStatus": "active"
+        const nextStatus = resolveStripeAccountStatus(account);
+        const usersSnap = await db.collection("users").where("stripeAccountId", "==", account.id).get();
+        if (!usersSnap.empty) {
+          const userDoc = usersSnap.docs[0];
+          const currentStatus = userDoc.data()?.producerProfile?.stripeStatus;
+          if (currentStatus !== nextStatus) {
+            await userDoc.ref.update({
+              "producerProfile.stripeStatus": nextStatus,
             });
-            console.log(`[stripeWebhook] Producer ${usersSnap.docs[0].id} Stripe status set to active.`);
+            console.log(`[stripeWebhook] Producer ${userDoc.id} Stripe status updated: ${currentStatus || "none"} -> ${nextStatus}.`);
           }
         }
       }
