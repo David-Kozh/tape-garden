@@ -181,5 +181,10 @@ service cloud.firestore {
     match /beatEmbeddings/{beatId} {
       allow read, write: if false;
     }
+
+    // 13. Checkout Sessions collection security (Admin SDK only: Cloud Functions)
+    match /checkoutSessions/{sessionId} {
+      allow read, write: if false;
+    }
   }
 }

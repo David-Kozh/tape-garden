@@ -1805,19 +1805,46 @@ export const createCheckoutSession = functions
       }
       const origin = dataOrigin;
 
-      const session = await stripe.checkout.sessions.create({
-        mode: "payment",
-        line_items: lineItems,
-        success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${origin}/cart`,
-        payment_intent_data: {
-          transfer_group: transferGroup,
-        },
-        metadata: {
-          buyerId: uid,
-          transferGroup: transferGroup,
-          cart: JSON.stringify(serializedCartItems),
-        },
+      // Persist cart snapshot in Firestore to avoid Stripe's 500-char metadata value limit
+      const checkoutSessionRef = db.collection("checkoutSessions").doc();
+      const expiresAt = admin.firestore.Timestamp.fromMillis(
+        Date.now() + 7 * 24 * 60 * 60 * 1000
+      );
+
+      await checkoutSessionRef.set({
+        buyerId: uid,
+        transferGroup,
+        items: serializedCartItems,
+        status: "pending",
+        createdAt: FieldValue.serverTimestamp(),
+        expiresAt,
+      });
+
+      let session: Stripe.Checkout.Session;
+      try {
+        session = await stripe.checkout.sessions.create({
+          mode: "payment",
+          line_items: lineItems,
+          success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${origin}/cart`,
+          payment_intent_data: {
+            transfer_group: transferGroup,
+          },
+          metadata: {
+            buyerId: uid,
+            transferGroup,
+            checkoutSessionDocId: checkoutSessionRef.id,
+          },
+        });
+      } catch (stripeErr) {
+        await checkoutSessionRef.delete().catch((cleanupErr) => {
+          console.warn(`[createCheckoutSession] Failed to clean up checkoutSessions/${checkoutSessionRef.id}:`, cleanupErr);
+        });
+        throw stripeErr;
+      }
+
+      await checkoutSessionRef.update({
+        stripeSessionId: session.id,
       });
 
       return { url: session.url };
@@ -1827,6 +1854,88 @@ export const createCheckoutSession = functions
       throw new functions.https.HttpsError("internal", "Failed to create checkout session.");
     }
   });
+
+interface SerializedCartItem {
+  itemId: string;
+  itemType: "beat" | "samplePack";
+  itemName?: string;
+  licenseType?: string;
+  streamCap?: number | null;
+  producerId: string;
+  producerName?: string;
+  producerStripeAccountId: string;
+  price: number;
+  upgradedFromPurchaseId?: string;
+  priorPricePaid?: number;
+}
+
+interface CartItemSplit {
+  platformFeeCents: number;
+  stripeFeeCents: number;
+  producerPayoutCents: number;
+}
+
+/**
+ * Splits a Stripe charge's net amount (`balance_transaction.net`) across all items in a
+ * (potentially multi-producer) cart using integer cents and the Largest Remainder Method.
+ *
+ * Model: Platform keeps 10% of each item's gross price; producers absorb Stripe processing
+ * fees proportionally to their share of the cart's gross total.
+ * Invariant: sum(platformFeeCents) + sum(producerPayoutCents) === totalNetCents.
+ */
+function calculateCartItemSplits(
+  cart: SerializedCartItem[],
+  totalNetCents: number
+): CartItemSplit[] {
+  const grossCentsList = cart.map((item) => Math.round(Number(item.price) * 100));
+  const totalGrossCents = grossCentsList.reduce((sum, c) => sum + c, 0);
+
+  if (totalGrossCents <= 0) {
+    throw new Error(`Invalid cart total gross cents: ${totalGrossCents}`);
+  }
+
+  // Proportionally allocate totalNetCents across cart items via Largest Remainder Method
+  const exactShares = grossCentsList.map((grossCents, index) => {
+    const exact = (totalNetCents * grossCents) / totalGrossCents;
+    const floored = Math.floor(exact);
+    return {
+      index,
+      grossCents,
+      floored,
+      remainder: exact - floored,
+    };
+  });
+
+  const flooredSum = exactShares.reduce((sum, s) => sum + s.floored, 0);
+  let centsToDistribute = totalNetCents - flooredSum;
+
+  const itemNetCents = exactShares.map((s) => s.floored);
+  const byRemainderDesc = [...exactShares].sort((a, b) => {
+    if (b.remainder !== a.remainder) return b.remainder - a.remainder;
+    if (b.grossCents !== a.grossCents) return b.grossCents - a.grossCents;
+    return a.index - b.index;
+  });
+
+  for (let i = 0; i < byRemainderDesc.length && centsToDistribute > 0; i++) {
+    itemNetCents[byRemainderDesc[i].index] += 1;
+    centsToDistribute -= 1;
+  }
+
+  return cart.map((_, index) => {
+    const grossCents = grossCentsList[index];
+    const netCents = itemNetCents[index];
+    const stripeFeeCents = grossCents - netCents;
+    const rawPlatformFeeCents = Math.round(grossCents * 0.10);
+    const producerPayoutCents = Math.max(0, netCents - rawPlatformFeeCents);
+    const platformFeeCents = netCents - producerPayoutCents;
+
+    return {
+      platformFeeCents,
+      stripeFeeCents,
+      producerPayoutCents,
+    };
+  });
+}
 
 /**
  * Cloud Function HTTPS Request: stripeWebhook
@@ -1873,48 +1982,92 @@ export const stripeWebhook = functions
       else if (event.type === "checkout.session.completed") {
         const session = event.data.object as Stripe.Checkout.Session;
 
-        if (session.payment_status === "paid" && session.metadata?.cart) {
-          const cart = JSON.parse(session.metadata.cart);
-          const buyerId = session.metadata.buyerId;
-          const transferGroup = session.metadata.transferGroup;
+        if (session.payment_status === "paid" && session.metadata?.checkoutSessionDocId) {
+          const checkoutSessionDocId = session.metadata.checkoutSessionDocId;
+          const checkoutSessionRef = db.collection("checkoutSessions").doc(checkoutSessionDocId);
+          const checkoutSessionSnap = await checkoutSessionRef.get();
+
+          if (!checkoutSessionSnap.exists) {
+            throw new Error(
+              `Checkout session snapshot checkoutSessions/${checkoutSessionDocId} not found for Stripe session ${session.id}`
+            );
+          }
+
+          const checkoutSessionData = checkoutSessionSnap.data()!;
+          const cart = (checkoutSessionData.items || []) as SerializedCartItem[];
+          if (cart.length === 0) {
+            throw new Error(
+              `Checkout session snapshot checkoutSessions/${checkoutSessionDocId} has no items`
+            );
+          }
+
+          const buyerId = (checkoutSessionData.buyerId || session.metadata.buyerId) as string;
+          const transferGroup = (checkoutSessionData.transferGroup || session.metadata.transferGroup) as string;
           const buyerEmail = session.customer_details?.email || null;
           const buyerLegalName = session.customer_details?.name?.trim() || null;
 
-          // Retrieve payment intent to get the latest charge for source_transaction
-          const paymentIntentId = session.payment_intent as string;
-          let chargeId: string | undefined = undefined;
-
-          if (paymentIntentId) {
-            const pi = await stripe.paymentIntents.retrieve(paymentIntentId);
-            chargeId = pi.latest_charge as string | undefined;
+          // Retrieve payment intent with expanded latest_charge.balance_transaction to read actual net amount
+          const paymentIntentId = session.payment_intent as string | null;
+          if (!paymentIntentId) {
+            throw new Error(`Missing payment_intent on checkout session ${session.id}`);
           }
 
-          for (const item of cart) {
+          const pi = await stripe.paymentIntents.retrieve(paymentIntentId, {
+            expand: ["latest_charge.balance_transaction"],
+          });
+
+          const latestCharge = pi.latest_charge;
+          if (!latestCharge || typeof latestCharge === "string") {
+            throw new Error(`Expanded latest_charge missing for payment intent ${paymentIntentId}`);
+          }
+
+          const chargeId = latestCharge.id;
+          let balanceTx: Stripe.BalanceTransaction | null = null;
+          if (latestCharge.balance_transaction) {
+            if (typeof latestCharge.balance_transaction === "string") {
+              balanceTx = await stripe.balanceTransactions.retrieve(latestCharge.balance_transaction);
+            } else {
+              balanceTx = latestCharge.balance_transaction;
+            }
+          }
+
+          if (!balanceTx) {
+            throw new Error(`Balance transaction not yet available for charge ${chargeId}`);
+          }
+
+          const splits = calculateCartItemSplits(cart, balanceTx.net);
+
+          for (let i = 0; i < cart.length; i++) {
+            const item = cart[i];
+            const split = splits[i];
             const purchaseId = `${session.id}_${item.itemId}`;
             const purchaseRef = db.collection("purchases").doc(purchaseId);
 
             const doc = await purchaseRef.get();
             if (!doc.exists) {
-              // Calculate split
-              const platformFee = item.price * 0.10;
-              const producerPayout = item.price * 0.90;
+              const platformFee = split.platformFeeCents / 100;
+              const stripeFee = split.stripeFeeCents / 100;
+              const producerPayout = split.producerPayoutCents / 100;
 
-              // Execute transfer idempotently
-              const transferParams: Stripe.TransferCreateParams = {
-                amount: Math.round(producerPayout * 100),
-                currency: "usd",
-                destination: item.producerStripeAccountId,
-                transfer_group: transferGroup,
-              };
+              let stripeTransferId: string | null = null;
+              let payoutStatus: "paid" | "skipped_zero" = "skipped_zero";
 
-              // Use source_transaction to bypass available balance delays
-              if (chargeId) {
-                transferParams.source_transaction = chargeId;
+              if (split.producerPayoutCents > 0) {
+                // Execute transfer idempotently
+                const transferParams: Stripe.TransferCreateParams = {
+                  amount: split.producerPayoutCents,
+                  currency: "usd",
+                  destination: item.producerStripeAccountId,
+                  transfer_group: transferGroup,
+                  source_transaction: chargeId,
+                };
+
+                const transfer = await stripe.transfers.create(transferParams, {
+                  idempotencyKey: `transfer_${purchaseId}`
+                });
+                stripeTransferId = transfer.id;
+                payoutStatus = "paid";
               }
-
-              const transfer = await stripe.transfers.create(transferParams, {
-                idempotencyKey: `transfer_${purchaseId}`
-              });
 
               await purchaseRef.set({
                 buyerId,
@@ -1933,13 +2086,14 @@ export const stripeWebhook = functions
                   typeof item.priorPricePaid === "number" ? item.priorPricePaid : null,
                 price: item.price,
                 platformFee,
+                stripeFee,
                 producerPayout,
                 currency: "usd",
                 stripeSessionId: session.id,
                 stripePaymentIntentId: paymentIntentId,
-                stripeTransferId: transfer.id,
+                stripeTransferId,
                 status: "completed",
-                payoutStatus: "paid",
+                payoutStatus,
                 createdAt: admin.firestore.FieldValue.serverTimestamp(),
               });
 
@@ -1958,6 +2112,12 @@ export const stripeWebhook = functions
               }
             }
           }
+
+          await checkoutSessionRef.update({
+            status: "completed",
+            stripeSessionId: session.id,
+            completedAt: admin.firestore.FieldValue.serverTimestamp(),
+          });
 
           console.log(`[stripeWebhook] Checkout session ${session.id} fully processed. License generation and email dispatched via onPurchaseCreated.`);
         }

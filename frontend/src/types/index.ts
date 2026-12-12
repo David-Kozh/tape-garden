@@ -134,8 +134,9 @@ export interface Purchase {
   upgradedToPurchaseId?: string | null; // Reference to new unlimited purchase if superseded
   priorPricePaid?: number | null; // Original limited license price credited toward upgrade
   price: number; // Total amount paid by buyer
-  platformFee: number; // Platform fee percentage / cut
-  producerPayout: number; // Net amount transferred to producer via Stripe Connect
+  platformFee: number; // Platform fee (10% of gross)
+  stripeFee?: number; // Stripe processing fee absorbed by producer
+  producerPayout: number; // Net amount transferred to producer via Stripe Connect (net - platformFee)
   stripeSessionId: string; // Stripe transaction session reference
   status: PurchaseStatus;
   createdAt: Date | string;
