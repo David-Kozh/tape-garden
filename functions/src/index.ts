@@ -27,6 +27,33 @@ const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
 const ALGOLIA_BEATS_INDEX = "beats";
 
+const ALLOWED_ORIGINS = new Set([
+  "https://www.tapegarden.shop",
+  "https://tapegarden.shop",
+  "https://tapegarden--tape-garden.us-east4.hosted.app",
+  "http://localhost:3000",
+  "http://127.0.0.1:3000",
+]);
+
+function validateAllowedOrigin(rawOrigin: unknown): string {
+  if (typeof rawOrigin !== "string" || !rawOrigin.trim()) {
+    throw new functions.https.HttpsError("invalid-argument", "The 'origin' parameter is required.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(rawOrigin);
+  } catch {
+    throw new functions.https.HttpsError("invalid-argument", "Invalid origin URL.");
+  }
+
+  if (!ALLOWED_ORIGINS.has(parsed.origin)) {
+    throw new functions.https.HttpsError("invalid-argument", "Unauthorized origin.");
+  }
+
+  return parsed.origin;
+}
+
 // Initialize Firebase Admin SDK
 admin.initializeApp();
 
@@ -1491,21 +1518,18 @@ export const createStripeConnectAccount = functions
       }
 
       // Generate account link
-      const dataOrigin = (data as Record<string, unknown>)?.origin as string | undefined;
-      if (!dataOrigin) {
-        throw new functions.https.HttpsError("invalid-argument", "The 'origin' parameter is required.");
-      }
-      const origin = dataOrigin;
+      const origin = validateAllowedOrigin((data as Record<string, unknown>)?.origin);
       const accountLink = await stripe.accountLinks.create({
         account: stripeAccountId,
-        refresh_url: `${origin}/dashboard/settings?stripe=refresh`,
-        return_url: `${origin}/dashboard/settings?stripe=return`,
+        refresh_url: `${origin}/dashboard?stripe=refresh`,
+        return_url: `${origin}/dashboard?stripe=return`,
         type: "account_onboarding",
       });
 
       return { url: accountLink.url };
     } catch (error) {
       console.error("[createStripeConnectAccount] Error:", error);
+      if (error instanceof functions.https.HttpsError) throw error;
       throw new functions.https.HttpsError("internal", "An error occurred creating Stripe Connect account.");
     }
   });
@@ -1799,11 +1823,7 @@ export const createCheckoutSession = functions
       }
 
       const transferGroup = `cart_${Math.random().toString(36).substring(2, 15)}`;
-      const dataOrigin = (data as Record<string, unknown>)?.origin as string | undefined;
-      if (!dataOrigin) {
-        throw new functions.https.HttpsError("invalid-argument", "The 'origin' parameter is required.");
-      }
-      const origin = dataOrigin;
+      const origin = validateAllowedOrigin((data as Record<string, unknown>)?.origin);
 
       // Persist cart snapshot in Firestore to avoid Stripe's 500-char metadata value limit
       const checkoutSessionRef = db.collection("checkoutSessions").doc();
@@ -1826,7 +1846,7 @@ export const createCheckoutSession = functions
           mode: "payment",
           line_items: lineItems,
           success_url: `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
-          cancel_url: `${origin}/cart`,
+          cancel_url: `${origin}/checkout`,
           payment_intent_data: {
             transfer_group: transferGroup,
           },
