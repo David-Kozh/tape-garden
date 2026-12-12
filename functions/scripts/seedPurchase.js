@@ -17,9 +17,10 @@ async function seed() {
       itemId: "test-beat-789",
       itemName: "Awesome Beat",
       licenseType: "non-exclusive",
-      price: 2999, // $29.99
-      platformFee: 299, // $2.99
-      producerPayout: 2699, // $26.99
+      price: 29.99,
+      platformFee: 3.00,
+      stripeFee: 1.17,
+      producerPayout: 25.82,
       stripeSessionId: "cs_test_abc123",
       status: "completed",
       createdAt: FieldValue.serverTimestamp()

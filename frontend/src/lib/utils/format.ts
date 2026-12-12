@@ -7,6 +7,17 @@ export function formatCents(cents: number): string {
 }
 
 /**
+ * Formats a monetary value stored in dollars into a formatted dollar string.
+ * e.g. 29.99 → "29.99", 1250 → "1,250.00", 0 → "0.00"
+ */
+export function formatDollars(amount: number): string {
+  return Number(amount || 0).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+/**
  * Standardizes common musical key inputs into compact notation:
  * - "[keyLetter] minor", "[keyLetter] min", "[keyLetter]min" → "[keyLetter]m"
  * - "[keyLetter] major", "[keyLetter] maj", "[keyLetter]maj" → "[keyLetter]"

@@ -1109,12 +1109,19 @@ export const onPurchaseCreatedHandler = functions
         const adminPeriodDoc = await transaction.get(adminSummaryPeriodRef);
         const adminAllTimeDoc = await transaction.get(adminSummaryAllTimeRef);
 
-        // 2. Perform all writes
+        // 2. Perform all writes (rounding dollar totals to 2 decimal places to prevent float noise)
+        const addDollars = (current: unknown, delta: unknown): number => {
+          const base = typeof current === "number" ? current : 0;
+          const inc = typeof delta === "number" ? delta : 0;
+          return Math.round((base + inc) * 100) / 100;
+        };
+
         // Update Producer Summary (YYYY-MM)
         if (prodDoc.exists) {
+          const prodData = prodDoc.data() || {};
           transaction.update(producerSummaryRef, {
             totalTransactions: FieldValue.increment(1),
-            totalRevenue: FieldValue.increment(producerPayout || 0),
+            totalRevenue: addDollars(prodData.totalRevenue, producerPayout),
             updatedAt: FieldValue.serverTimestamp()
           });
         } else {
@@ -1123,43 +1130,45 @@ export const onPurchaseCreatedHandler = functions
             producerId: producerId,
             period: period,
             totalTransactions: 1,
-            totalRevenue: producerPayout || 0,
+            totalRevenue: addDollars(0, producerPayout),
             updatedAt: FieldValue.serverTimestamp()
           });
         }
 
         // Update Admin Summary (YYYY-MM)
         if (adminPeriodDoc.exists) {
+          const adminPeriodData = adminPeriodDoc.data() || {};
           transaction.update(adminSummaryPeriodRef, {
             totalTransactions: FieldValue.increment(1),
-            totalRevenue: FieldValue.increment(price || 0),
-            totalPlatformFees: FieldValue.increment(platformFee || 0),
+            totalRevenue: addDollars(adminPeriodData.totalRevenue, price),
+            totalPlatformFees: addDollars(adminPeriodData.totalPlatformFees, platformFee),
             updatedAt: FieldValue.serverTimestamp()
           });
         } else {
           transaction.set(adminSummaryPeriodRef, {
             id: period,
             totalTransactions: 1,
-            totalRevenue: price || 0,
-            totalPlatformFees: platformFee || 0,
+            totalRevenue: addDollars(0, price),
+            totalPlatformFees: addDollars(0, platformFee),
             updatedAt: FieldValue.serverTimestamp()
           });
         }
 
         // Update Admin Summary (All-Time)
         if (adminAllTimeDoc.exists) {
+          const adminAllTimeData = adminAllTimeDoc.data() || {};
           transaction.update(adminSummaryAllTimeRef, {
             totalTransactions: FieldValue.increment(1),
-            totalRevenue: FieldValue.increment(price || 0),
-            totalPlatformFees: FieldValue.increment(platformFee || 0),
+            totalRevenue: addDollars(adminAllTimeData.totalRevenue, price),
+            totalPlatformFees: addDollars(adminAllTimeData.totalPlatformFees, platformFee),
             updatedAt: FieldValue.serverTimestamp()
           });
         } else {
           transaction.set(adminSummaryAllTimeRef, {
             id: "all-time",
             totalTransactions: 1,
-            totalRevenue: price || 0,
-            totalPlatformFees: platformFee || 0,
+            totalRevenue: addDollars(0, price),
+            totalPlatformFees: addDollars(0, platformFee),
             updatedAt: FieldValue.serverTimestamp()
           });
         }
