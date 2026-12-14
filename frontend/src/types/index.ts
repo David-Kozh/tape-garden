@@ -46,6 +46,7 @@ export interface User {
     avatarUrl: string;
     backgroundPattern?: string; // ID of the selected Hero Pattern (e.g. 'topography')
     stripeStatus?: "pending" | "active" | "restricted" | null;
+    reducedFeeEligible?: boolean; // True if >= $1,500 gross sales in prior 6 completed months (7% platform fee)
   } | null;
 }
 
@@ -134,7 +135,7 @@ export interface Purchase {
   upgradedToPurchaseId?: string | null; // Reference to new unlimited purchase if superseded
   priorPricePaid?: number | null; // Original limited license price credited toward upgrade
   price: number; // Total amount paid by buyer
-  platformFee: number; // Platform fee (10% of gross)
+  platformFee: number; // Platform fee (10% of gross, or 7% for eligible producers)
   stripeFee?: number; // Stripe processing fee absorbed by producer
   producerPayout: number; // Net amount transferred to producer via Stripe Connect (net - platformFee)
   stripeSessionId: string; // Stripe transaction session reference
@@ -183,9 +184,10 @@ export interface FlaggedItem {
 export interface ProducerSalesSummary {
   id: string; // e.g. "{producerId}_YYYY-MM"
   producerId: string; // Reference to `users.uid`
-  period: string; // e.g. "YYYY-MM"
+  period: string; // e.g. "YYYY-MM" (America/New_York)
   totalTransactions: number;
-  totalRevenue: number;
+  totalRevenue: number; // Net producer payout
+  totalGrossRevenue?: number; // Gross item price total (used for 6-month fee tier eligibility)
   updatedAt: Date | string;
 }
 

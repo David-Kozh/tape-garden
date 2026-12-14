@@ -27,6 +27,49 @@ const geminiApiKey = defineSecret("GEMINI_API_KEY");
 
 const ALGOLIA_BEATS_INDEX = "beats";
 
+const STANDARD_PLATFORM_FEE_RATE = 0.10;
+const REDUCED_PLATFORM_FEE_RATE = 0.07;
+const REDUCED_FEE_SIX_MONTH_GROSS_THRESHOLD = 1500;
+const APP_TIMEZONE = "America/New_York";
+
+/**
+ * Formats a Date into a "YYYY-MM" period string in America/New_York (EST/EDT).
+ */
+function getEasternYearMonth(date: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+  }).formatToParts(date);
+
+  const year = parts.find((p) => p.type === "year")?.value;
+  const month = parts.find((p) => p.type === "month")?.value;
+  if (!year || !month) {
+    throw new Error("Failed to format date in America/New_York timezone.");
+  }
+  return `${year}-${month}`;
+}
+
+/**
+ * Returns the previous `count` completed calendar month "YYYY-MM" period strings
+ * relative to `referenceDate` in America/New_York (EST/EDT), ordered oldest to newest.
+ */
+function getPreviousEasternPeriods(count: number, referenceDate: Date = new Date()): string[] {
+  const currentPeriod = getEasternYearMonth(referenceDate);
+  const [yearStr, monthStr] = currentPeriod.split("-");
+  const baseYear = Number(yearStr);
+  const baseMonthIndex = Number(monthStr) - 1;
+
+  const periods: string[] = [];
+  for (let offset = count; offset >= 1; offset--) {
+    const d = new Date(Date.UTC(baseYear, baseMonthIndex - offset, 1));
+    const y = d.getUTCFullYear();
+    const m = String(d.getUTCMonth() + 1).padStart(2, "0");
+    periods.push(`${y}-${m}`);
+  }
+  return periods;
+}
+
 const ALLOWED_ORIGINS = new Set([
   "https://www.tapegarden.shop",
   "https://tapegarden.shop",
@@ -205,6 +248,7 @@ export const reviewApplication = functions
             allocatedBeatSlots: 2,
             allocatedSamplePackSlots: 2,
             lastSlotIncrementDate: FieldValue.serverTimestamp(),
+            reducedFeeEligible: false,
             bio: "",
             socialLinks: [],
             avatarUrl: "",
@@ -1094,9 +1138,12 @@ export const onPurchaseCreatedHandler = functions
 
     const db = getFirestore(admin.app(), "tape-garden-db");
 
-    // We aggregate by period (YYYY-MM) and 'all-time'
-    const now = new Date();
-    const period = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+    // We aggregate by period (YYYY-MM in America/New_York) and 'all-time'
+    const createdAtDate =
+      purchaseData.createdAt && typeof purchaseData.createdAt.toDate === "function"
+        ? purchaseData.createdAt.toDate()
+        : new Date();
+    const period = getEasternYearMonth(createdAtDate);
 
     const producerSummaryRef = db.collection("producerSalesSummary").doc(`${producerId}_${period}`);
     const adminSummaryPeriodRef = db.collection("adminSalesSummary").doc(period);
@@ -1122,6 +1169,7 @@ export const onPurchaseCreatedHandler = functions
           transaction.update(producerSummaryRef, {
             totalTransactions: FieldValue.increment(1),
             totalRevenue: addDollars(prodData.totalRevenue, producerPayout),
+            totalGrossRevenue: addDollars(prodData.totalGrossRevenue, price),
             updatedAt: FieldValue.serverTimestamp()
           });
         } else {
@@ -1131,6 +1179,7 @@ export const onPurchaseCreatedHandler = functions
             period: period,
             totalTransactions: 1,
             totalRevenue: addDollars(0, producerPayout),
+            totalGrossRevenue: addDollars(0, price),
             updatedAt: FieldValue.serverTimestamp()
           });
         }
@@ -1259,15 +1308,11 @@ export const onPurchaseCreatedHandler = functions
         }
       }
 
-      const createdAtDate =
-        purchaseData.createdAt && typeof purchaseData.createdAt.toDate === "function"
-          ? purchaseData.createdAt.toDate()
-          : now;
       const effectiveDate = createdAtDate.toLocaleDateString("en-US", {
         year: "numeric",
         month: "long",
         day: "numeric",
-        timeZone: "UTC",
+        timeZone: APP_TIMEZONE,
       });
 
       const pdfBuffer = await renderLicensePdfBuffer({
@@ -1807,6 +1852,7 @@ export const createCheckoutSession = functions
             producerId: beatData.producerId,
             producerName: producerData.displayName || "Producer",
             producerStripeAccountId: producerData.stripeAccountId,
+            reducedFeeEligible: Boolean(producerData.producerProfile?.reducedFeeEligible),
             price: finalPrice,
             ...(upgradedFromPurchaseId
               ? {
@@ -1845,6 +1891,7 @@ export const createCheckoutSession = functions
             producerId: packData.producerId,
             producerName: producerData.displayName || "Producer",
             producerStripeAccountId: producerData.stripeAccountId,
+            reducedFeeEligible: Boolean(producerData.producerProfile?.reducedFeeEligible),
             price: packData.price,
           });
         }
@@ -1916,6 +1963,7 @@ interface SerializedCartItem {
   producerId: string;
   producerName?: string;
   producerStripeAccountId: string;
+  reducedFeeEligible?: boolean;
   price: number;
   upgradedFromPurchaseId?: string;
   priorPricePaid?: number;
@@ -1931,8 +1979,9 @@ interface CartItemSplit {
  * Splits a Stripe charge's net amount (`balance_transaction.net`) across all items in a
  * (potentially multi-producer) cart using integer cents and the Largest Remainder Method.
  *
- * Model: Platform keeps 10% of each item's gross price; producers absorb Stripe processing
- * fees proportionally to their share of the cart's gross total.
+ * Model: Platform keeps 10% (or 7% for reduced-fee eligible producers) of each item's
+ * gross price; producers absorb Stripe processing fees proportionally to their share
+ * of the cart's gross total.
  * Invariant: sum(platformFeeCents) + sum(producerPayoutCents) === totalNetCents.
  */
 function calculateCartItemSplits(
@@ -1973,11 +2022,14 @@ function calculateCartItemSplits(
     centsToDistribute -= 1;
   }
 
-  return cart.map((_, index) => {
+  return cart.map((item, index) => {
     const grossCents = grossCentsList[index];
     const netCents = itemNetCents[index];
     const stripeFeeCents = grossCents - netCents;
-    const rawPlatformFeeCents = Math.round(grossCents * 0.10);
+    const feeRate = item.reducedFeeEligible
+      ? REDUCED_PLATFORM_FEE_RATE
+      : STANDARD_PLATFORM_FEE_RATE;
+    const rawPlatformFeeCents = Math.round(grossCents * feeRate);
     const producerPayoutCents = Math.max(0, netCents - rawPlatformFeeCents);
     const platformFeeCents = netCents - producerPayoutCents;
 
@@ -2323,6 +2375,113 @@ export const incrementUploadSlots = functions
     }
   });
 
+/**
+ * Scheduled Job: evaluateProducerFeeEligibility
+ * Runs at midnight America/New_York (EST/EDT) on the 1st of every month.
+ * Evaluates each approved producer's gross sales over the prior 6 completed
+ * calendar months and updates `producerProfile.reducedFeeEligible` (true if >= $1,500).
+ */
+export const evaluateProducerFeeEligibility = functions
+  .region("us-east4")
+  .runWith({ maxInstances: 1 })
+  .pubsub.schedule("0 0 1 * *")
+  .timeZone(APP_TIMEZONE)
+  .onRun(async () => {
+    console.log("[evaluateProducerFeeEligibility] Starting monthly fee eligibility check.");
+    const db = getFirestore(admin.app(), "tape-garden-db");
+
+    try {
+      const periods = getPreviousEasternPeriods(6);
+      console.log(`[evaluateProducerFeeEligibility] Evaluating 6-month window: ${periods.join(", ")}`);
+
+      const producersSnapshot = await db.collection("users")
+        .where("role", "==", "producer")
+        .where("producerProfile.status", "==", "approved")
+        .get();
+
+      if (producersSnapshot.empty) {
+        console.log("[evaluateProducerFeeEligibility] No approved producers found.");
+        return null;
+      }
+
+      let batch = db.batch();
+      let operationCount = 0;
+      let updatedToEligible = 0;
+      let updatedToStandard = 0;
+      let unchangedCount = 0;
+      let failedBatchCount = 0;
+
+      const commitBatch = async (currentBatch: admin.firestore.WriteBatch, count: number) => {
+        try {
+          await currentBatch.commit();
+        } catch (error) {
+          console.error("[evaluateProducerFeeEligibility] Failed to commit a batch of", count, "updates:", error);
+          failedBatchCount += count;
+        }
+      };
+
+      const thresholdCents = Math.round(REDUCED_FEE_SIX_MONTH_GROSS_THRESHOLD * 100);
+
+      for (const producerDoc of producersSnapshot.docs) {
+        const producerId = producerDoc.id;
+        const profile = producerDoc.data().producerProfile || {};
+        const currentlyEligible = Boolean(profile.reducedFeeEligible);
+
+        const summaryRefs = periods.map((period) =>
+          db.collection("producerSalesSummary").doc(`${producerId}_${period}`)
+        );
+        const summaryDocs = await db.getAll(...summaryRefs);
+
+        let sixMonthGrossCents = 0;
+        for (const summarySnap of summaryDocs) {
+          if (!summarySnap.exists) continue;
+          const summaryData = summarySnap.data();
+          const grossDollars =
+            typeof summaryData?.totalGrossRevenue === "number" ? summaryData.totalGrossRevenue : 0;
+          sixMonthGrossCents += Math.round(grossDollars * 100);
+        }
+
+        const shouldBeEligible = sixMonthGrossCents >= thresholdCents;
+
+        if (currentlyEligible === shouldBeEligible) {
+          unchangedCount++;
+          continue;
+        }
+
+        batch.update(producerDoc.ref, {
+          "producerProfile.reducedFeeEligible": shouldBeEligible,
+        });
+
+        if (shouldBeEligible) {
+          updatedToEligible++;
+        } else {
+          updatedToStandard++;
+        }
+        operationCount++;
+
+        if (operationCount === 500) {
+          await commitBatch(batch, operationCount);
+          batch = db.batch();
+          operationCount = 0;
+        }
+      }
+
+      if (operationCount > 0) {
+        await commitBatch(batch, operationCount);
+      }
+
+      console.log(
+        `[evaluateProducerFeeEligibility] Job complete. Window: [${periods[0]}..${periods[periods.length - 1]}], ` +
+        `Promoted (7%): ${updatedToEligible}, Reverted (10%): ${updatedToStandard}, ` +
+        `Unchanged: ${unchangedCount}, Failed in batches: ${failedBatchCount}`
+      );
+      return null;
+    } catch (error) {
+      console.error("[evaluateProducerFeeEligibility] Fatal error during eligibility check:", error);
+      return null;
+    }
+  });
+
 interface GenerateInviteData {
   inviteeName: string;
 }
@@ -2432,6 +2591,19 @@ export const acceptInvite = functions
       throw new functions.https.HttpsError("unauthenticated", "You must be logged in to accept an invite.");
     }
 
+    if (context.auth.token.role === "producer" || context.auth.token.producer) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "This account is already registered as a producer."
+      );
+    }
+    if (context.auth.token.role === "admin" || context.auth.token.admin) {
+      throw new functions.https.HttpsError(
+        "failed-precondition",
+        "Admin accounts cannot accept producer invites."
+      );
+    }
+
     const uid = context.auth.uid;
     const authEmail = context.auth.token.email || "";
     const authName = context.auth.token.name || "Anonymous";
@@ -2464,6 +2636,20 @@ export const acceptInvite = functions
 
         // Get user doc (must happen before any writes)
         const userDoc = await transaction.get(userRef);
+        const existingUserData = userDoc.exists ? userDoc.data()! : null;
+
+        if (existingUserData?.role === "producer") {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            "This account is already registered as a producer."
+          );
+        }
+        if (existingUserData?.role === "admin") {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            "Admin accounts cannot accept producer invites."
+          );
+        }
 
         // Mark invite as used
         transaction.update(inviteRef, {
@@ -2472,34 +2658,27 @@ export const acceptInvite = functions
           usedAt: FieldValue.serverTimestamp(),
         });
 
-        let producerProfile = {
+        const producerProfile = {
           status: "approved",
           allocatedBeatSlots: 2,
           allocatedSamplePackSlots: 2,
           lastSlotIncrementDate: FieldValue.serverTimestamp(),
+          reducedFeeEligible: false,
           bio: profileData?.bio || "",
           socialLinks: profileData?.socialLinks || [],
           avatarUrl: profileData?.photoURL || "",
         };
 
-        if (userDoc.exists) {
-          const userData = userDoc.data()!;
-          // Merge existing profile data if they already had some
-          const existingProfile = userData.producerProfile || {};
-          producerProfile = {
-            ...producerProfile,
-            bio: profileData?.bio || existingProfile.bio || "",
-            socialLinks: profileData?.socialLinks || existingProfile.socialLinks || [],
-            avatarUrl: profileData?.photoURL || existingProfile.avatarUrl || "",
-          };
-
-          transaction.set(userRef, {
+        if (existingUserData) {
+          // Preserve existing user/buyer fields (uid, email, createdAt, stripeCustomerId, etc.)
+          transaction.update(userRef, {
             role: "producer",
-            displayName: profileData?.displayName || userData.displayName,
+            displayName: profileData?.displayName || existingUserData.displayName || authName,
+            stripeAccountId: null,
             producerProfile,
-          }, { merge: true });
+          });
         } else {
-          // If the user document doesn't exist yet
+          // If the user document hasn't been created by onUserCreated yet
           transaction.set(userRef, {
             uid: uid,
             role: "producer",
@@ -2509,7 +2688,7 @@ export const acceptInvite = functions
             stripeCustomerId: null,
             stripeAccountId: null,
             producerProfile,
-          }, { merge: true });
+          });
         }
       });
 

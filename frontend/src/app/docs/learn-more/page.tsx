@@ -303,13 +303,19 @@ export default function LearnMorePage() {
                   <ul className="list-disc pl-5 space-y-2">
                     <li>
                       <strong className="text-foreground">
-                        90 / 10 Revenue Split:
+                        90 / 10 Revenue Split (93 / 7 Reduced Tier):
                       </strong>{" "}
                       Producers keep{" "}
                       <strong className="text-foreground">90%</strong> of every
                       sale, and Tape Garden takes a{" "}
                       <strong className="text-foreground">10%</strong> platform
-                      fee.
+                      fee. Producers who reach{" "}
+                      <strong className="text-foreground">$1,500</strong> in
+                      gross sales over a rolling 6-month window qualify for a
+                      reduced <strong className="text-foreground">7%</strong>{" "}
+                      platform fee (keeping{" "}
+                      <strong className="text-foreground">93%</strong> before
+                      Stripe processing fees).
                     </li>
                     <li>
                       <strong className="text-foreground">
