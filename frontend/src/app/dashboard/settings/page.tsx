@@ -188,10 +188,12 @@ export default function SettingsPage() {
       };
 
       // Merge producer profile fields individually to respect security rules
-      if (data.bio !== undefined) updateData["producerProfile.bio"] = data.bio;
-      if (socialLinksStrings !== undefined) updateData["producerProfile.socialLinks"] = socialLinksStrings;
-      if (avatarUrl) updateData["producerProfile.avatarUrl"] = avatarUrl;
-      if (data.backgroundPattern !== undefined) updateData["producerProfile.backgroundPattern"] = data.backgroundPattern;
+      if (role === "producer") {
+        if (data.bio !== undefined) updateData["producerProfile.bio"] = data.bio;
+        if (socialLinksStrings !== undefined) updateData["producerProfile.socialLinks"] = socialLinksStrings;
+        if (avatarUrl) updateData["producerProfile.avatarUrl"] = avatarUrl;
+        if (data.backgroundPattern !== undefined) updateData["producerProfile.backgroundPattern"] = data.backgroundPattern;
+      }
 
       await updateDoc(docRef, updateData);
       notify("Success", "Profile updated successfully!");
