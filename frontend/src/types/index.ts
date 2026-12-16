@@ -47,6 +47,7 @@ export interface User {
     backgroundPattern?: string; // ID of the selected Hero Pattern (e.g. 'topography')
     stripeStatus?: "pending" | "active" | "restricted" | null;
     reducedFeeEligible?: boolean; // True if >= $1,500 gross sales in prior 6 completed months (7% platform fee)
+    oldestUnpaidFundsAt?: Date | string | null; // Timestamp of oldest unpaid balance (for 2-year holding limit safeguard)
   } | null;
 }
 
@@ -320,3 +321,33 @@ export type ReportCase =
   | CopyrightInfringementCase
   | ProducerReportCase
   | ItemIssueCase;
+
+export type PayoutStatus =
+  | "locking"
+  | "pending"
+  | "in_transit"
+  | "paid"
+  | "failed"
+  | "canceled";
+
+export type PayoutTrigger = "manual" | "aging_auto_sweep";
+
+/**
+ * 11. Producer Payouts Collection Definition
+ * Matches collection `/payouts/{producerId}_{YYYY-MM}`
+ */
+export interface ProducerPayout {
+  id: string; // "{producerId}_{YYYY-MM}"
+  producerId: string;
+  stripeAccountId: string;
+  period: string; // "YYYY-MM" in America/New_York
+  stripePayoutId?: string | null;
+  amountCents: number;
+  currency: "usd";
+  status: PayoutStatus;
+  attemptCount: number;
+  trigger: PayoutTrigger;
+  failureMessage?: string | null;
+  createdAt: Date | string;
+  updatedAt: Date | string;
+}

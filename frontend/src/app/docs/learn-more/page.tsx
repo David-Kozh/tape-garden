@@ -337,6 +337,23 @@ export default function LearnMorePage() {
                       remain listenable in the gallery, but checkout is disabled
                       until payout verification is complete.
                     </li>
+                    <li>
+                      <strong className="text-foreground">
+                        Manual Payout Schedule ($50 Min, 1/Month):
+                      </strong>{" "}
+                      Funds from completed sales settle into your Stripe Express
+                      balance (typically clearing from pending to available in{" "}
+                      <strong className="text-foreground">2–7 days</strong>).
+                      Once your available balance reaches{" "}
+                      <strong className="text-foreground">$50.00</strong>, you
+                      can request{" "}
+                      <strong className="text-foreground">
+                        1 full-balance payout per calendar month (ET)
+                      </strong>{" "}
+                      directly from your Studio Overview card. Balances below
+                      $50 that approach Stripe&apos;s 2-year holding limit are
+                      automatically swept to your bank account—no action needed.
+                    </li>
                   </ul>
                 </div>
 

@@ -31,6 +31,10 @@ const STANDARD_PLATFORM_FEE_RATE = 0.10;
 const REDUCED_PLATFORM_FEE_RATE = 0.07;
 const REDUCED_FEE_SIX_MONTH_GROSS_THRESHOLD = 1500;
 const APP_TIMEZONE = "America/New_York";
+const MIN_PAYOUT_AMOUNT_CENTS = 5000; // $50.00 minimum available USD balance
+const AGING_PAYOUT_THRESHOLD_MONTHS = 22; // 2-month buffer before Stripe's 24-month US holding limit
+const PENDING_FUNDS_AGING_BUFFER_MS = 7 * 24 * 60 * 60 * 1000;
+const ACTIVE_PAYOUT_STATUSES = new Set(["pending", "in_transit", "paid"]);
 
 /**
  * Formats a Date into a "YYYY-MM" period string in America/New_York (EST/EDT).
@@ -68,6 +72,81 @@ function getPreviousEasternPeriods(count: number, referenceDate: Date = new Date
     periods.push(`${y}-${m}`);
   }
   return periods;
+}
+
+/**
+ * Returns the Unix timestamp (seconds) of midnight on the 1st of the current
+ * calendar month in America/New_York (EST/EDT).
+ */
+function getEasternMonthStartUnix(date: Date = new Date()): number {
+  const period = getEasternYearMonth(date);
+  const [yearStr, monthStr] = period.split("-");
+  const year = Number(yearStr);
+  const month = Number(monthStr); // 1-12
+  const approxUtc = new Date(Date.UTC(year, month - 1, 1, 5, 0, 0));
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: APP_TIMEZONE,
+    hourCycle: "h23",
+    hour: "2-digit",
+  }).formatToParts(approxUtc);
+  const hourInEt = Number(parts.find((p) => p.type === "hour")?.value ?? "0");
+  // Midnight on the 1st in America/New_York is 04:00 UTC during EDT or 05:00 UTC during EST.
+  const utcHour = hourInEt === 1 ? 4 : 5;
+  return Math.floor(Date.UTC(year, month - 1, 1, utcHour, 0, 0) / 1000);
+}
+
+/**
+ * Returns the next "YYYY-MM" period after the given "YYYY-MM" string.
+ */
+function getNextEasternPeriod(period: string): string {
+  const [yearStr, monthStr] = period.split("-");
+  const d = new Date(Date.UTC(Number(yearStr), Number(monthStr), 1));
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Returns a Date representing `now` minus `AGING_PAYOUT_THRESHOLD_MONTHS` calendar months.
+ */
+function getAgingCutoffDate(now: Date = new Date()): Date {
+  return new Date(
+    Date.UTC(
+      now.getUTCFullYear(),
+      now.getUTCMonth() - AGING_PAYOUT_THRESHOLD_MONTHS,
+      now.getUTCDate(),
+      now.getUTCHours(),
+      now.getUTCMinutes(),
+      now.getUTCSeconds()
+    )
+  );
+}
+
+/**
+ * Checks whether a producer's `oldestUnpaidFundsAt` timestamp has reached the aging bypass window.
+ */
+function isAgingBypassEligible(oldestUnpaidFundsAt: unknown, now: Date = new Date()): boolean {
+  if (!oldestUnpaidFundsAt) return false;
+  let oldestDate: Date | null = null;
+  if (
+    typeof oldestUnpaidFundsAt === "object" &&
+    oldestUnpaidFundsAt !== null &&
+    "toDate" in oldestUnpaidFundsAt &&
+    typeof (oldestUnpaidFundsAt as { toDate: () => Date }).toDate === "function"
+  ) {
+    oldestDate = (oldestUnpaidFundsAt as { toDate: () => Date }).toDate();
+  } else if (oldestUnpaidFundsAt instanceof Date) {
+    oldestDate = oldestUnpaidFundsAt;
+  } else if (typeof oldestUnpaidFundsAt === "string" || typeof oldestUnpaidFundsAt === "number") {
+    const parsed = new Date(oldestUnpaidFundsAt);
+    if (!isNaN(parsed.getTime())) oldestDate = parsed;
+  }
+  if (!oldestDate) return false;
+  return oldestDate.getTime() <= getAgingCutoffDate(now).getTime();
+}
+
+function extractUsdBalanceCents(balance: Stripe.Balance): { availableCents: number; pendingCents: number } {
+  const availableCents = balance.available.find((b) => b.currency === "usd")?.amount ?? 0;
+  const pendingCents = balance.pending.find((b) => b.currency === "usd")?.amount ?? 0;
+  return { availableCents, pendingCents };
 }
 
 const ALLOWED_ORIGINS = new Set([
@@ -1584,6 +1663,13 @@ export const createStripeConnectAccount = functions
           capabilities: {
             transfers: { requested: true },
           },
+          settings: {
+            payouts: {
+              schedule: {
+                interval: "manual",
+              },
+            },
+          },
         });
         stripeAccountId = account.id;
 
@@ -1683,6 +1769,308 @@ export const verifyStripeAccount = functions
     } catch (error) {
       console.error("[verifyStripeAccount] Error:", error);
       throw new functions.https.HttpsError("internal", "An error occurred verifying Stripe account.");
+    }
+  });
+
+/**
+ * Cloud Function HTTPS Callable: getStripeBalance
+ * Returns the producer's real-time Available and Pending USD balance from Stripe,
+ * along with monthly payout eligibility and aging bypass status.
+ */
+export const getStripeBalance = functions
+  .region("us-east4")
+  .runWith({ secrets: [stripeSecretKey] })
+  .https.onCall(async (_data: unknown, context) => {
+    if (!context.auth || !context.auth.token.producer) {
+      throw new functions.https.HttpsError("permission-denied", "Only producers can view Stripe balance.");
+    }
+    const uid = context.auth.uid;
+    const db = getFirestore(admin.app(), "tape-garden-db");
+
+    try {
+      const userDoc = await db.collection("users").doc(uid).get();
+      const userData = userDoc.data();
+      const stripeAccountId = userData?.stripeAccountId as string | undefined;
+
+      if (!stripeAccountId || userData?.producerProfile?.stripeStatus !== "active") {
+        throw new functions.https.HttpsError("failed-precondition", "Stripe account is not active.");
+      }
+
+      const stripe = new Stripe(stripeSecretKey.value(), { apiVersion: "2026-09-30.endive" });
+      const currentPeriod = getEasternYearMonth();
+      const startOfMonthUnix = getEasternMonthStartUnix();
+      const payoutDocRef = db.collection("payouts").doc(`${uid}_${currentPeriod}`);
+
+      const [balance, payoutsList, payoutDocSnap] = await Promise.all([
+        stripe.balance.retrieve({}, { stripeAccount: stripeAccountId }),
+        stripe.payouts.list(
+          { created: { gte: startOfMonthUnix }, limit: 20 },
+          { stripeAccount: stripeAccountId }
+        ),
+        payoutDocRef.get(),
+      ]);
+
+      const { availableCents, pendingCents } = extractUsdBalanceCents(balance);
+      const activeStripePayout = payoutsList.data.find((p) => ACTIVE_PAYOUT_STATUSES.has(p.status)) || null;
+      const payoutDocData = payoutDocSnap.exists ? payoutDocSnap.data() : null;
+      const isDocActive = Boolean(
+        payoutDocData && (payoutDocData.status === "locking" || ACTIVE_PAYOUT_STATUSES.has(payoutDocData.status))
+      );
+
+      const hasPayoutThisMonth = Boolean(activeStripePayout || isDocActive);
+      let activePayout: { amountCents: number; status: string; createdAt: number } | null = null;
+      if (activeStripePayout) {
+        activePayout = {
+          amountCents: activeStripePayout.amount,
+          status: activeStripePayout.status,
+          createdAt: activeStripePayout.created * 1000,
+        };
+      } else if (isDocActive && payoutDocData) {
+        activePayout = {
+          amountCents: Number(payoutDocData.amountCents || 0),
+          status: String(payoutDocData.status),
+          createdAt: payoutDocData.createdAt?.toMillis?.() ?? Date.now(),
+        };
+      }
+
+      const agingBypassEligible = isAgingBypassEligible(userData?.producerProfile?.oldestUnpaidFundsAt);
+      const meetsThreshold = availableCents >= MIN_PAYOUT_AMOUNT_CENTS || (agingBypassEligible && availableCents > 0);
+      const canRequestPayout = !hasPayoutThisMonth && meetsThreshold;
+
+      return {
+        availableCents,
+        pendingCents,
+        minPayoutCents: MIN_PAYOUT_AMOUNT_CENTS,
+        hasPayoutThisMonth,
+        activePayout,
+        agingBypassEligible,
+        canRequestPayout,
+        nextEligiblePeriod: getNextEasternPeriod(currentPeriod),
+      };
+    } catch (error) {
+      console.error("[getStripeBalance] Error:", error);
+      if (error instanceof functions.https.HttpsError) throw error;
+      throw new functions.https.HttpsError("internal", "An error occurred fetching your Stripe balance.");
+    }
+  });
+
+/**
+ * Cloud Function HTTPS Callable: requestStripePayout
+ * Manually initiates a full-sweep standard payout for an approved producer.
+ * Enforces max 1 active/completed payout per Eastern calendar month, $50 minimum
+ * (bypassed at 22+ months of unpaid fund age), and atomic double-click locking.
+ */
+export const requestStripePayout = functions
+  .region("us-east4")
+  .runWith({ secrets: [stripeSecretKey] })
+  .https.onCall(async (_data: unknown, context) => {
+    if (!context.auth || !context.auth.token.producer) {
+      throw new functions.https.HttpsError("permission-denied", "Only producers can request payouts.");
+    }
+    const uid = context.auth.uid;
+    const db = getFirestore(admin.app(), "tape-garden-db");
+
+    const userRef = db.collection("users").doc(uid);
+    const userDoc = await userRef.get();
+    const userData = userDoc.data();
+
+    if (!userDoc.exists || !userData) {
+      throw new functions.https.HttpsError("not-found", "Producer account not found.");
+    }
+    if (userData.producerProfile?.status !== "approved") {
+      throw new functions.https.HttpsError("permission-denied", "Producer account is not approved.");
+    }
+    const stripeAccountId = userData.stripeAccountId as string | undefined;
+    if (!stripeAccountId || userData.producerProfile?.stripeStatus !== "active") {
+      throw new functions.https.HttpsError("failed-precondition", "Your Stripe account must be active to request a payout.");
+    }
+
+    const currentPeriod = getEasternYearMonth();
+    const startOfMonthUnix = getEasternMonthStartUnix();
+    const payoutDocRef = db.collection("payouts").doc(`${uid}_${currentPeriod}`);
+
+    // Step 1: Acquire atomic Firestore lock to prevent double-click / concurrent payout requests
+    let attemptCount = 1;
+    let previousDocData: admin.firestore.DocumentData | null = null;
+
+    await db.runTransaction(async (tx) => {
+      const snap = await tx.get(payoutDocRef);
+      if (snap.exists) {
+        const existing = snap.data()!;
+        if (existing.status === "locking" || ACTIVE_PAYOUT_STATUSES.has(existing.status)) {
+          throw new functions.https.HttpsError(
+            "failed-precondition",
+            "You have already requested a payout this month. Your next payout will be available on the 1st of next month (ET)."
+          );
+        }
+        previousDocData = existing;
+        attemptCount = Number(existing.attemptCount || 0) + 1;
+        tx.update(payoutDocRef, {
+          status: "locking",
+          attemptCount,
+          trigger: "manual",
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      } else {
+        tx.set(payoutDocRef, {
+          producerId: uid,
+          stripeAccountId,
+          period: currentPeriod,
+          stripePayoutId: null,
+          amountCents: 0,
+          currency: "usd",
+          status: "locking",
+          attemptCount: 1,
+          trigger: "manual",
+          failureMessage: null,
+          createdAt: FieldValue.serverTimestamp(),
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+      }
+    });
+
+    const releaseLock = async () => {
+      try {
+        if (previousDocData) {
+          await payoutDocRef.set(previousDocData);
+        } else {
+          await payoutDocRef.delete();
+        }
+      } catch (releaseErr) {
+        console.error(`[requestStripePayout] Failed to release lock for ${payoutDocRef.id}:`, releaseErr);
+      }
+    };
+
+    try {
+      const stripe = new Stripe(stripeSecretKey.value(), { apiVersion: "2026-09-30.endive" });
+
+      // Step 2: Verify Stripe account capability, monthly payout count, and available USD balance
+      const [account, payoutsList, balance] = await Promise.all([
+        stripe.accounts.retrieve(stripeAccountId),
+        stripe.payouts.list(
+          { created: { gte: startOfMonthUnix }, limit: 20 },
+          { stripeAccount: stripeAccountId }
+        ),
+        stripe.balance.retrieve({}, { stripeAccount: stripeAccountId }),
+      ]);
+
+      if (!account.payouts_enabled) {
+        await releaseLock();
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "Payouts are currently disabled on your Stripe account. Please verify your bank details in Stripe."
+        );
+      }
+
+      const existingActiveStripePayout = payoutsList.data.find((p) => ACTIVE_PAYOUT_STATUSES.has(p.status));
+      if (existingActiveStripePayout) {
+        await payoutDocRef.set(
+          {
+            producerId: uid,
+            stripeAccountId,
+            period: currentPeriod,
+            stripePayoutId: existingActiveStripePayout.id,
+            amountCents: existingActiveStripePayout.amount,
+            currency: "usd",
+            status: existingActiveStripePayout.status,
+            attemptCount,
+            trigger: "manual",
+            failureMessage: null,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "A payout has already been sent this month. Your next payout will be available on the 1st of next month (ET)."
+        );
+      }
+
+      const { availableCents, pendingCents } = extractUsdBalanceCents(balance);
+      const agingBypassEligible = isAgingBypassEligible(userData.producerProfile?.oldestUnpaidFundsAt);
+
+      if (availableCents <= 0) {
+        await releaseLock();
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "You do not have an available USD balance to pay out."
+        );
+      }
+
+      if (availableCents < MIN_PAYOUT_AMOUNT_CENTS && !agingBypassEligible) {
+        await releaseLock();
+        throw new functions.https.HttpsError(
+          "failed-precondition",
+          "A minimum available balance of $50.00 is required to request a payout."
+        );
+      }
+
+      // Step 3: Trigger full-sweep standard payout with deterministic idempotency key
+      const payout = await stripe.payouts.create(
+        {
+          amount: availableCents,
+          currency: "usd",
+          method: "standard",
+          metadata: {
+            producerId: uid,
+            period: currentPeriod,
+            trigger: "manual",
+          },
+        },
+        {
+          stripeAccount: stripeAccountId,
+          idempotencyKey: `payout_${uid}_${currentPeriod}_attempt_${attemptCount}`,
+        }
+      );
+
+      const previousOldestUnpaidFundsAt = userData.producerProfile?.oldestUnpaidFundsAt ?? null;
+
+      await payoutDocRef.set(
+        {
+          producerId: uid,
+          stripeAccountId,
+          period: currentPeriod,
+          stripePayoutId: payout.id,
+          amountCents: availableCents,
+          currency: "usd",
+          status: payout.status,
+          attemptCount,
+          trigger: "manual",
+          failureMessage: null,
+          previousOldestUnpaidFundsAt,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      // Reset oldestUnpaidFundsAt if no pending funds remain; otherwise retain a conservative 7-day buffer
+      const nextOldestUnpaidFundsAt =
+        pendingCents <= 0
+          ? null
+          : admin.firestore.Timestamp.fromMillis(Date.now() - PENDING_FUNDS_AGING_BUFFER_MS);
+
+      await userRef.update({
+        "producerProfile.oldestUnpaidFundsAt": nextOldestUnpaidFundsAt,
+      });
+
+      console.log(
+        `[requestStripePayout] Issued payout ${payout.id} ($${(availableCents / 100).toFixed(2)}) for producer ${uid} (${currentPeriod}).`
+      );
+
+      return {
+        payoutId: payout.id,
+        amountCents: availableCents,
+        status: payout.status,
+        period: currentPeriod,
+      };
+    } catch (error) {
+      if (error instanceof functions.https.HttpsError) throw error;
+      await releaseLock();
+      console.error("[requestStripePayout] Error:", error);
+      throw new functions.https.HttpsError(
+        "internal",
+        "An error occurred while requesting your payout. Please try again."
+      );
     }
   });
 
@@ -2173,6 +2561,24 @@ export const stripeWebhook = functions
                 });
                 stripeTransferId = transfer.id;
                 payoutStatus = "paid";
+
+                // Record oldestUnpaidFundsAt if not yet set (for 2-year holding limit safeguard)
+                try {
+                  const producerRef = db.collection("users").doc(item.producerId);
+                  await db.runTransaction(async (tx) => {
+                    const producerSnap = await tx.get(producerRef);
+                    if (producerSnap.exists && !producerSnap.data()?.producerProfile?.oldestUnpaidFundsAt) {
+                      tx.update(producerRef, {
+                        "producerProfile.oldestUnpaidFundsAt": FieldValue.serverTimestamp(),
+                      });
+                    }
+                  });
+                } catch (agingErr) {
+                  console.warn(
+                    `[stripeWebhook] Failed to record oldestUnpaidFundsAt for producer ${item.producerId}:`,
+                    agingErr
+                  );
+                }
               }
 
               await purchaseRef.set({
@@ -2226,6 +2632,86 @@ export const stripeWebhook = functions
           });
 
           console.log(`[stripeWebhook] Checkout session ${session.id} fully processed. License generation and email dispatched via onPurchaseCreated.`);
+        }
+      }
+      else if (
+        event.type === "payout.paid" ||
+        event.type === "payout.failed" ||
+        event.type === "payout.canceled"
+      ) {
+        const payoutObj = event.data.object as Stripe.Payout;
+        let payoutDocSnap: admin.firestore.DocumentSnapshot | null = null;
+
+        if (payoutObj.metadata?.producerId && payoutObj.metadata?.period) {
+          const directSnap = await db
+            .collection("payouts")
+            .doc(`${payoutObj.metadata.producerId}_${payoutObj.metadata.period}`)
+            .get();
+          if (directSnap.exists) {
+            payoutDocSnap = directSnap;
+          }
+        }
+
+        if (!payoutDocSnap) {
+          const querySnap = await db
+            .collection("payouts")
+            .where("stripePayoutId", "==", payoutObj.id)
+            .limit(1)
+            .get();
+          if (!querySnap.empty) {
+            payoutDocSnap = querySnap.docs[0];
+          }
+        }
+
+        if (payoutDocSnap) {
+          const payoutData = payoutDocSnap.data()!;
+          await payoutDocSnap.ref.update({
+            status: payoutObj.status,
+            failureMessage: payoutObj.failure_message || null,
+            updatedAt: FieldValue.serverTimestamp(),
+          });
+
+          console.log(
+            `[stripeWebhook] Updated payout ${payoutDocSnap.id} (${payoutObj.id}) to status=${payoutObj.status}.`
+          );
+
+          if (event.type === "payout.failed") {
+            const producerId = payoutData.producerId as string | undefined;
+            if (producerId) {
+              // Restore oldestUnpaidFundsAt so funds aren't treated as newly aged after a failed payout
+              const producerRef = db.collection("users").doc(producerId);
+              const producerSnap = await producerRef.get();
+              if (producerSnap.exists) {
+                const producerData = producerSnap.data()!;
+                if (!producerData.producerProfile?.oldestUnpaidFundsAt) {
+                  await producerRef.update({
+                    "producerProfile.oldestUnpaidFundsAt":
+                      payoutData.previousOldestUnpaidFundsAt || admin.firestore.Timestamp.now(),
+                  });
+                }
+
+                if (producerData.email) {
+                  const amountFormatted = `$${(payoutObj.amount / 100).toFixed(2)}`;
+                  const reasonText = payoutObj.failure_message
+                    ? `<p><strong>Reason reported by Stripe:</strong> ${payoutObj.failure_message}</p>`
+                    : "";
+                  try {
+                    const resend = new Resend(resendApiKey.value());
+                    await resend.emails.send({
+                      from: "Tape Garden <notifications@mail.tapegarden.shop>",
+                      to: producerData.email,
+                      subject: "Action Required: Your Tape Garden Payout Failed",
+                      html: `<p>Hi ${producerData.displayName || "Producer"},</p><p>Your recent payout request of <strong>${amountFormatted}</strong> could not be completed by your bank.</p>${reasonText}<p>Your funds remain safe in your Stripe balance. Please open your Stripe Express Dashboard from Studio Overview to verify or update your bank details, then request your payout again—failed payouts do not count against your monthly payout limit.</p>`,
+                    });
+                  } catch (emailErr) {
+                    console.error(`[stripeWebhook] Failed to send payout failure email to ${producerData.email}:`, emailErr);
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          console.log(`[stripeWebhook] Received ${event.type} for untracked payout ${payoutObj.id}; skipping.`);
         }
       }
 
@@ -2478,6 +2964,148 @@ export const evaluateProducerFeeEligibility = functions
       return null;
     } catch (error) {
       console.error("[evaluateProducerFeeEligibility] Fatal error during eligibility check:", error);
+      return null;
+    }
+  });
+
+/**
+ * Scheduled Job: sweepAgingProducerBalances
+ * Runs at 06:00 America/New_York on the 1st of every month.
+ * Finds producers whose oldest unpaid funds are >= 22 months old (2-month buffer
+ * before Stripe's 24-month US Express holding limit) and automatically triggers
+ * a standard full-sweep payout, bypassing the $50 minimum.
+ */
+export const sweepAgingProducerBalances = functions
+  .region("us-east4")
+  .runWith({ maxInstances: 1, secrets: [stripeSecretKey, resendApiKey] })
+  .pubsub.schedule("0 6 1 * *")
+  .timeZone(APP_TIMEZONE)
+  .onRun(async () => {
+    console.log("[sweepAgingProducerBalances] Starting monthly aging balance sweep.");
+    const db = getFirestore(admin.app(), "tape-garden-db");
+    const stripe = new Stripe(stripeSecretKey.value(), { apiVersion: "2026-09-30.endive" });
+
+    try {
+      const cutoffDate = getAgingCutoffDate();
+      const cutoffTimestamp = admin.firestore.Timestamp.fromDate(cutoffDate);
+      const currentPeriod = getEasternYearMonth();
+
+      const agingSnap = await db
+        .collection("users")
+        .where("producerProfile.oldestUnpaidFundsAt", "<=", cutoffTimestamp)
+        .get();
+
+      if (agingSnap.empty) {
+        console.log("[sweepAgingProducerBalances] No producers with aging balances found.");
+        return null;
+      }
+
+      let sweptCount = 0;
+      let clearedZeroCount = 0;
+      let skippedCount = 0;
+      let errorCount = 0;
+
+      for (const userDoc of agingSnap.docs) {
+        const producerId = userDoc.id;
+        const userData = userDoc.data();
+        const stripeAccountId = userData.stripeAccountId as string | undefined;
+
+        if (!stripeAccountId || userData.producerProfile?.stripeStatus !== "active") {
+          skippedCount++;
+          continue;
+        }
+
+        try {
+          const balance = await stripe.balance.retrieve({}, { stripeAccount: stripeAccountId });
+          const { availableCents, pendingCents } = extractUsdBalanceCents(balance);
+
+          if (availableCents <= 0 && pendingCents <= 0) {
+            await userDoc.ref.update({
+              "producerProfile.oldestUnpaidFundsAt": null,
+            });
+            clearedZeroCount++;
+            continue;
+          }
+
+          if (availableCents <= 0) {
+            skippedCount++;
+            continue;
+          }
+
+          const payout = await stripe.payouts.create(
+            {
+              amount: availableCents,
+              currency: "usd",
+              method: "standard",
+              metadata: {
+                producerId,
+                period: currentPeriod,
+                trigger: "aging_auto_sweep",
+              },
+            },
+            {
+              stripeAccount: stripeAccountId,
+              idempotencyKey: `aging_sweep_${producerId}_${currentPeriod}`,
+            }
+          );
+
+          const payoutDocRef = db.collection("payouts").doc(`${producerId}_${currentPeriod}`);
+          await payoutDocRef.set(
+            {
+              producerId,
+              stripeAccountId,
+              period: currentPeriod,
+              stripePayoutId: payout.id,
+              amountCents: availableCents,
+              currency: "usd",
+              status: payout.status,
+              attemptCount: 1,
+              trigger: "aging_auto_sweep",
+              failureMessage: null,
+              previousOldestUnpaidFundsAt: userData.producerProfile?.oldestUnpaidFundsAt ?? null,
+              createdAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+
+          const nextOldestUnpaidFundsAt =
+            pendingCents <= 0
+              ? null
+              : admin.firestore.Timestamp.fromMillis(Date.now() - PENDING_FUNDS_AGING_BUFFER_MS);
+
+          await userDoc.ref.update({
+            "producerProfile.oldestUnpaidFundsAt": nextOldestUnpaidFundsAt,
+          });
+
+          if (userData.email) {
+            const amountFormatted = `$${(availableCents / 100).toFixed(2)}`;
+            try {
+              const resend = new Resend(resendApiKey.value());
+              await resend.emails.send({
+                from: "Tape Garden <notifications@mail.tapegarden.shop>",
+                to: userData.email,
+                subject: "Automatic Payout Issued from Tape Garden",
+                html: `<p>Hi ${userData.displayName || "Producer"},</p><p>We automatically issued a payout of <strong>${amountFormatted}</strong> to your connected bank account because your balance was approaching Stripe's 2-year holding limit (bypassing the standard $50 minimum).</p><p>You can view payout details anytime from your Stripe Express Dashboard in Studio Overview.</p>`,
+              });
+            } catch (emailErr) {
+              console.error(`[sweepAgingProducerBalances] Failed to email ${userData.email}:`, emailErr);
+            }
+          }
+
+          sweptCount++;
+        } catch (err) {
+          errorCount++;
+          console.error(`[sweepAgingProducerBalances] Failed to sweep balance for producer ${producerId}:`, err);
+        }
+      }
+
+      console.log(
+        `[sweepAgingProducerBalances] Job complete. Swept: ${sweptCount}, Cleared Zero: ${clearedZeroCount}, Skipped: ${skippedCount}, Errors: ${errorCount}`
+      );
+      return null;
+    } catch (error) {
+      console.error("[sweepAgingProducerBalances] Fatal error:", error);
       return null;
     }
   });

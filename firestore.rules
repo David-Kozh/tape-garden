@@ -31,7 +31,8 @@ service cloud.firestore {
         request.resource.data.producerProfile.allocatedSamplePackSlots == resource.data.producerProfile.allocatedSamplePackSlots &&
         request.resource.data.producerProfile.lastSlotIncrementDate == resource.data.producerProfile.lastSlotIncrementDate &&
         request.resource.data.producerProfile.get('stripeStatus', null) == resource.data.producerProfile.get('stripeStatus', null) &&
-        request.resource.data.producerProfile.get('reducedFeeEligible', false) == resource.data.producerProfile.get('reducedFeeEligible', false)
+        request.resource.data.producerProfile.get('reducedFeeEligible', false) == resource.data.producerProfile.get('reducedFeeEligible', false) &&
+        request.resource.data.producerProfile.get('oldestUnpaidFundsAt', null) == resource.data.producerProfile.get('oldestUnpaidFundsAt', null)
       );
     }
 
@@ -192,6 +193,12 @@ service cloud.firestore {
     // 13. Checkout Sessions collection security (Admin SDK only: Cloud Functions)
     match /checkoutSessions/{sessionId} {
       allow read, write: if false;
+    }
+
+    // 14. Producer Payouts collection security (Admin SDK writes; producer reads own records)
+    match /payouts/{payoutId} {
+      allow read: if isAdmin() || (isProducer() && resource.data.producerId == request.auth.uid);
+      allow write: if false;
     }
   }
 }

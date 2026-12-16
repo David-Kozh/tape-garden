@@ -1,16 +1,65 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useAuth } from "@/context/AuthContext";
 import { db, functions } from "@/lib/firebase";
 import { doc, getDoc, collection, query, where, getCountFromServer } from "firebase/firestore";
 import { httpsCallable } from "firebase/functions";
 import type { User } from "@/types";
-import { Clock, CheckCircle2, AlertCircle, Loader2 } from "lucide-react";
+import { Clock, CheckCircle2, AlertCircle, Loader2, ArrowUpRight, Banknote } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/skeleton";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { BasicSalesStats } from "@/components/dashboard/BasicSalesStats";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
+
+interface StripeBalanceData {
+  availableCents: number;
+  pendingCents: number;
+  minPayoutCents: number;
+  hasPayoutThisMonth: boolean;
+  activePayout: {
+    amountCents: number;
+    status: string;
+    createdAt: number;
+  } | null;
+  agingBypassEligible: boolean;
+  canRequestPayout: boolean;
+  nextEligiblePeriod: string;
+}
+
+function formatCents(cents: number): string {
+  const isNegative = cents < 0;
+  const formatted = (Math.abs(cents) / 100).toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+  });
+  return isNegative ? `-${formatted}` : formatted;
+}
+
+function formatNextEligiblePeriod(period: string): string {
+  const [yearStr, monthStr] = period.split("-");
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  if (!year || !month) return "the 1st of next month";
+  const d = new Date(Date.UTC(year, month - 1, 1));
+  return d.toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
 export default function DashboardOverview() {
   const { user, role } = useAuth();
   const router = useRouter();
@@ -22,6 +71,26 @@ export default function DashboardOverview() {
   const [stripeAccountId, setStripeAccountId] = useState<string | null>(null);
   const [stripeStatus, setStripeStatus] = useState<string | null>(null);
   const [stripeLoading, setStripeLoading] = useState(false);
+  const [balanceData, setBalanceData] = useState<StripeBalanceData | null>(null);
+  const [balanceLoading, setBalanceLoading] = useState(false);
+  const [balanceError, setBalanceError] = useState<string | null>(null);
+  const [payoutConfirmOpen, setPayoutConfirmOpen] = useState(false);
+  const [requestingPayout, setRequestingPayout] = useState(false);
+
+  const fetchStripeBalance = useCallback(async () => {
+    setBalanceLoading(true);
+    setBalanceError(null);
+    try {
+      const getStripeBalance = httpsCallable(functions, "getStripeBalance");
+      const res = await getStripeBalance();
+      setBalanceData(res.data as StripeBalanceData);
+    } catch (error) {
+      console.error("Error fetching Stripe balance:", error);
+      setBalanceError("Unable to load balance right now.");
+    } finally {
+      setBalanceLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (role && role !== "producer" && role !== "admin") {
@@ -49,14 +118,18 @@ export default function DashboardOverview() {
             const currentStatus = userData.producerProfile.stripeStatus;
             setStripeStatus(currentStatus);
 
-            // Auto-verify if pending or restricted
-            if (currentStatus === "pending" || currentStatus === "restricted") {
+            if (currentStatus === "active") {
+              fetchStripeBalance();
+            } else if (currentStatus === "pending" || currentStatus === "restricted") {
               try {
                 const verifyStripeAccount = httpsCallable(functions, "verifyStripeAccount");
                 const res = await verifyStripeAccount();
                 const verifyData = res.data as { status: string };
                 if (verifyData.status && verifyData.status !== "not_connected") {
                   setStripeStatus(verifyData.status);
+                  if (verifyData.status === "active") {
+                    fetchStripeBalance();
+                  }
                 }
               } catch (e) {
                 console.error("Error verifying Stripe account status:", e);
@@ -91,7 +164,7 @@ export default function DashboardOverview() {
     }
 
     fetchDashboardData();
-  }, [user, role]);
+  }, [user, role, fetchStripeBalance]);
 
   const handleConnectStripe = async () => {
     setStripeLoading(true);
@@ -119,6 +192,27 @@ export default function DashboardOverview() {
       const err = error as Error;
       toast.error("Error", { description: err.message || "Failed to load Stripe dashboard." });
       setStripeLoading(false);
+    }
+  };
+
+  const handleConfirmPayout = async () => {
+    setRequestingPayout(true);
+    try {
+      const requestStripePayout = httpsCallable(functions, "requestStripePayout");
+      const res = await requestStripePayout();
+      const result = res.data as { amountCents: number; payoutId: string; status: string };
+      setPayoutConfirmOpen(false);
+      toast.success("Payout requested", {
+        description: `${formatCents(result.amountCents)} is on its way to your connected bank account.`,
+      });
+      await fetchStripeBalance();
+    } catch (error: unknown) {
+      const err = error as Error;
+      toast.error("Payout failed", {
+        description: err.message || "Could not request payout. Please try again.",
+      });
+    } finally {
+      setRequestingPayout(false);
     }
   };
 
@@ -167,11 +261,88 @@ export default function DashboardOverview() {
               </div>
             ) : stripeStatus === "active" ? (
               <div className="space-y-4">
-                <p className="text-sm text-green-600 dark:text-green-400 font-medium">Your Stripe account is active and ready to receive payouts.</p>
-                <Button onClick={handleViewStripeDashboard} disabled={stripeLoading} variant="outline" className="w-full">
-                  {stripeLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
-                  View Stripe Dashboard
-                </Button>
+                {balanceLoading && !balanceData ? (
+                  <div className="space-y-2.5 rounded-lg bg-muted/40 p-3.5 border border-border/60">
+                    <Skeleton className="h-7 w-28" />
+                    <Skeleton className="h-4 w-36" />
+                  </div>
+                ) : balanceData ? (
+                  <div className="space-y-2 rounded-lg bg-muted/40 p-3.5 border border-border/60">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                        Available
+                      </span>
+                      <span className="text-2xl font-bold tracking-tight text-foreground">
+                        {formatCents(balanceData.availableCents)}
+                      </span>
+                    </div>
+                    <div className="flex items-baseline justify-between gap-2 text-xs text-muted-foreground">
+                      <span>Pending</span>
+                      <span className="font-medium text-foreground/80">
+                        {formatCents(balanceData.pendingCents)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground/80 pt-0.5">
+                      New sales typically clear in 2–7 days.
+                    </p>
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    {balanceError || "Your Stripe account is active and ready for payouts."}
+                  </p>
+                )}
+
+                {balanceData?.activePayout &&
+                  (balanceData.activePayout.status === "pending" ||
+                    balanceData.activePayout.status === "in_transit" ||
+                    balanceData.activePayout.status === "locking") && (
+                    <div className="rounded-md bg-primary/10 border border-primary/20 px-3 py-2 text-xs text-foreground">
+                      Payout of{" "}
+                      <span className="font-semibold">
+                        {formatCents(balanceData.activePayout.amountCents)}
+                      </span>{" "}
+                      is on the way to your bank.
+                    </div>
+                  )}
+
+                <div className="space-y-2">
+                  <Button
+                    onClick={() => setPayoutConfirmOpen(true)}
+                    disabled={!balanceData?.canRequestPayout || requestingPayout || balanceLoading}
+                    className="w-full"
+                  >
+                    {requestingPayout ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <Banknote className="mr-2 h-4 w-4" />
+                    )}
+                    Request Payout
+                  </Button>
+
+                  {balanceData && !balanceData.canRequestPayout && (
+                    <p className="text-xs text-center text-muted-foreground">
+                      {balanceData.hasPayoutThisMonth
+                        ? `Next payout available ${formatNextEligiblePeriod(balanceData.nextEligiblePeriod)} (ET)`
+                        : balanceData.agingBypassEligible
+                        ? "No available balance to pay out."
+                        : `Minimum ${formatCents(balanceData.minPayoutCents)} available to request payout`}
+                    </p>
+                  )}
+
+                  <Button
+                    onClick={handleViewStripeDashboard}
+                    disabled={stripeLoading}
+                    variant="outline"
+                    className="w-full"
+                  >
+                    {stripeLoading ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <ArrowUpRight className="mr-2 h-4 w-4" />
+                    )}
+                    View Stripe Dashboard
+                  </Button>
+                </div>
               </div>
             ) : stripeStatus === "restricted" ? (
               <div className="space-y-4">
@@ -260,6 +431,29 @@ export default function DashboardOverview() {
 
       {/* Sales Chart */}
       <BasicSalesStats />
+
+      {/* Confirm Payout Dialog */}
+      <AlertDialog open={payoutConfirmOpen} onOpenChange={setPayoutConfirmOpen}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Request Payout</AlertDialogTitle>
+            <AlertDialogDescription>
+              Sweep your full available balance of{" "}
+              <strong className="text-foreground">
+                {balanceData ? formatCents(balanceData.availableCents) : "$0.00"}
+              </strong>{" "}
+              to your connected bank account via standard transfer? You can request 1 payout per calendar month (ET).
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={requestingPayout}>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleConfirmPayout} disabled={requestingPayout}>
+              {requestingPayout && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              Confirm Payout
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
     </div>
   );
