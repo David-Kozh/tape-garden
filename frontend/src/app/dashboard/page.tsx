@@ -240,7 +240,7 @@ export default function DashboardOverview() {
         <p className="text-muted-foreground mt-1">Manage your presence and check your slot usage.</p>
       </div>
 
-      <div className="grid gap-6 md:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-6 md:grid-cols-2">
         {/* Stripe Payouts Card */}
         <div className="bg-card border border-border rounded-xl p-6 shadow-sm flex flex-col">
           <h3 className="font-semibold text-lg mb-4 flex items-center gap-2">
@@ -365,7 +365,7 @@ export default function DashboardOverview() {
         </div>
 
         {/* Slot Usage Card */}
-        <div className="bg-card border border-border rounded-xl p-6 shadow-sm lg:col-span-2">
+        <div className="bg-card border border-border rounded-xl p-6 shadow-sm">
           <h3 className="font-semibold text-lg mb-6 flex items-center gap-2">
             <span className="bg-secondary/10 p-2 rounded-md text-secondary">
               <Clock className="w-5 h-5" />
